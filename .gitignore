@@ -218,3 +218,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Experiment outputs. runs/ is committed for now (teacher generations for student training)
+# until they move to Hugging Face; job logs and lock files are not.
+runs/**/.lock
+runs/test/
+logs/

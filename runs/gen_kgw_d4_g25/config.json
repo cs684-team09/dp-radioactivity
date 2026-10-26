@@ -1,0 +1,16 @@
+{
+  "model": "HuggingFaceTB/SmolLM2-360M-Instruct",
+  "dataset": "tatsu-lab/alpaca",
+  "n_prompts": 200,
+  "delta": 4.0,
+  "gamma": 0.25,
+  "key": 15485863,
+  "temperature": 0.7,
+  "top_p": 0.95,
+  "max_new_tokens": 256,
+  "batch_size": 32,
+  "seed": 0,
+  "fp16": false,
+  "vocab_size": 49152,
+  "git_commit": "unknown"
+}

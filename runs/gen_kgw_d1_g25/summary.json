@@ -1,0 +1,14 @@
+{
+  "delta": 1.0,
+  "gamma": 0.25,
+  "key": 15485863,
+  "n_answers": 200,
+  "n_scored": 153,
+  "min_tokens": 16,
+  "mean_scored_tokens": 84.75,
+  "mean_z": 2.6363404229098526,
+  "median_z": 2.569046515733026,
+  "z_threshold": 4.0,
+  "detection_rate": 0.20261437908496732,
+  "auc_vs_null": 0.9006269174336401
+}
