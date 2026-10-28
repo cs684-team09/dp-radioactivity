@@ -23,11 +23,18 @@ from kgw import GreenList, KGWLogitsProcessor
 FIXED = ["model", "dataset", "delta", "gamma", "key", "temperature", "top_p", "max_new_tokens",
          "batch_size", "seed", "fp16", "vocab_size"]
 
+# Teacher models by short name: (Hugging Face id, default batch size). The batch sizes fit an 11 GB GPU in fp32.
+# All SmolLM2 sizes share one tokenizer, so the same key gives the same green lists for every teacher.
+MODELS = {
+    "smollm2-360m": ("HuggingFaceTB/SmolLM2-360M-Instruct", 64),
+    "smollm2-1.7b": ("HuggingFaceTB/SmolLM2-1.7B-Instruct", 16),
+}
+
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run-dir", required=True)
-    p.add_argument("--model", default="HuggingFaceTB/SmolLM2-360M-Instruct")
+    p.add_argument("--model", default="smollm2-1.7b", help=f"one of {list(MODELS)} or a Hugging Face id")
     p.add_argument("--dataset", default="tatsu-lab/alpaca")
     p.add_argument("--n-prompts", type=int, default=200)
     p.add_argument("--delta", type=float, default=0.0, help="watermark strength; 0 = no watermark")
@@ -36,10 +43,13 @@ def parse_args():
     p.add_argument("--temperature", type=float, default=0.7)
     p.add_argument("--top-p", type=float, default=0.95)
     p.add_argument("--max-new-tokens", type=int, default=256)
-    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--batch-size", type=int, help="default: per model, see MODELS (16 for other ids)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--fp16", action="store_true")
-    return p.parse_args()
+    args = p.parse_args()
+    model_id, batch_size = MODELS.get(args.model, (args.model, 16))
+    args.model, args.batch_size = model_id, args.batch_size or batch_size
+    return args
 
 
 def git_commit():
@@ -85,6 +95,7 @@ def main():
         print(f"{run}/DONE exists, nothing to do")
         return
     print(f"git commit: {git_commit()}", flush=True)
+    print(f"model: {args.model}, batch size: {args.batch_size}", flush=True)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"device: {torch.cuda.get_device_name() if device == 'cuda' else 'cpu'}", flush=True)
@@ -148,8 +159,9 @@ def main():
             n_new = sum(len(json.loads(line)["token_ids"]) for line in lines)
             n_steps = seqs.shape[1] - enc.input_ids.shape[1]
             dt = time.time() - t0
+            mem = f", peak GPU mem {torch.cuda.max_memory_allocated() / 2**30:.1f} GB" if device == "cuda" else ""
             print(f"batch {b + 1}/{len(batches)}: {len(done)}/{len(prompts)} done, "
-                  f"{n_new / dt:.0f} tok/s, {1000 * dt / n_steps:.0f} ms/step", flush=True)
+                  f"{n_new / dt:.0f} tok/s, {1000 * dt / n_steps:.0f} ms/step{mem}", flush=True)
 
     (run / "DONE").write_text(f"{len(done)} prompts\n")
     print("done", flush=True)

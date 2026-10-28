@@ -8,6 +8,7 @@
 #SBATCH --time=01:25:00
 #SBATCH --signal=B:USR1@300
 #SBATCH --output=logs/%x-%j.out
+#SBATCH --exclude=cook033  # a broken GPU there makes jobs fall back to CPU; here so resubmitted jobs keep it
 
 # Usage (from the repo root on Cook, after `mkdir -p logs`):
 #   sbatch --job-name=teacher_d2 teacher/generate.sbatch --run-dir runs/teacher_kgw_d2_g25 --delta 2
@@ -19,6 +20,7 @@ module purge
 module load llm-r580-llamacpp/2026.10
 source ~/venvs/cs684/bin/activate
 export HF_HUB_OFFLINE=1  # model and dataset were downloaded once from the login node
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True  # the growing KV cache otherwise fragments GPU memory
 
 echo "job $SLURM_JOB_ID on $(hostname), commit $(git rev-parse HEAD 2>/dev/null || echo unknown), args: $*"
 

@@ -13,7 +13,8 @@ kgw.py                   shared: KGW watermark (logits processor) and detector (
 detect.py                shared: scores a run folder, writes scores.jsonl + summary.json
 teacher/generate.py      teacher: answers prompts, optionally watermarked
 teacher/generate.sbatch  Cook job for teacher/generate.py (resumable, self-resubmitting)
-runs/<run>/              outputs, one folder per run (committed for now, see "Data")
+upload.py                shared: uploads a finished run folder to a Hugging Face dataset repo
+runs/<run>/              outputs, one folder per run (not in git; data goes to Hugging Face, see "Data")
 ```
 
 Run everything from the repo root (`python -m teacher.generate ...`, `python detect.py ...`)
@@ -23,12 +24,19 @@ so the shared `kgw.py` imports.
 
 | | |
 |---|---|
-| Model | [`HuggingFaceTB/SmolLM2-360M-Instruct`](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct) (revision `a10cc15`), fp32 |
-| Prompts | [`tatsu-lab/alpaca`](https://huggingface.co/datasets/tatsu-lab/alpaca), `train` split, 200 random rows (`torch.randperm`, seed 0). Prompt = `instruction`, plus `"\n\n" + input` when `input` is non-empty |
+| Model | [`HuggingFaceTB/SmolLM2-1.7B-Instruct`](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B-Instruct) (revision `31b70e2`), fp32, batch size 16 (`--model smollm2-1.7b`, the default) |
+| Prompts | [`tatsu-lab/alpaca`](https://huggingface.co/datasets/tatsu-lab/alpaca), `train` split, 20,000 random rows (`torch.randperm`, seed 0). Prompt = `instruction`, plus `"\n\n" + input` when `input` is non-empty |
 | Chat format | the model's chat template with a single user turn (the template adds its default system prompt, "You are a helpful AI assistant named SmolLM, trained by Hugging Face") |
 | Sampling | temperature 0.7, top-p 0.95, max 256 new tokens, seed 0 |
 
-Alpaca is a placeholder for testing the pipeline; the real prompt set is still to be decided.
+- **Other teachers:** `--model smollm2-360m` (SmolLM2-360M-Instruct, batch size 64) was used for the first pilot runs
+  and still works. `--model` also takes any Hugging Face id; short names and default batch sizes are in `MODELS` in
+  `teacher/generate.py`.
+- **Same prompts at every δ:** every run with the same seed answers the same prompts in the same order, with the
+  same random draws. Only δ differs between runs. The first n rows of the permutation are the same for any n,
+  so the 200-prompt pilot's prompts are the first 200 of the 20,000.
+- **Held-out prompts:** the ~32,000 Alpaca rows not among the 20,000 can be used to evaluate students.
+- **Prompt set:** Alpaca may still be replaced; the real prompt set isn't final.
 
 ### KGW watermark
 
@@ -59,8 +67,12 @@ An answer counts as detected at z > 4. Answers with fewer than 16 scored pairs a
 
 ## Data
 
-The current runs are `runs/gen_kgw_d{0,1,2,4}_g25/`. Each has 200 answers to the **same** 200 prompts
-(same `id`s), one per watermark strength:
+Teacher runs go to private Hugging Face dataset repos, one repo per run, e.g.
+`sraghunathan21/smollm2-1.7b-instruct-kgw-delta2` (see "Running on Cook" for uploading and downloading).
+`runs/` is no longer committed to git. The 360M pilot runs `runs/gen_kgw_d{0,1,2,4}_g25/` committed earlier are
+still in git for now (`student/TESTING_ON_COOK.md` uses them).
+
+Every run folder (and every repo) has the same files. The runs at different δ answer the **same** prompts (same `id`s):
 
 - `generations.jsonl`: one answer per line.
   ```json
@@ -73,7 +85,7 @@ The current runs are `runs/gen_kgw_d{0,1,2,4}_g25/`. Each has 200 answers to the
 - `config.json`: every setting that produced the run (model, dataset, δ, γ, key, sampling, vocab size, git commit).
 - `scores.jsonl`, `summary.json`: per-answer and per-run detection results.
 
-Results (`python detect.py runs/gen_kgw_d*_g25 --null-run runs/gen_kgw_d0_g25`):
+Results of the **360M pilot** (200 prompts, `python detect.py runs/gen_kgw_d*_g25 --null-run runs/gen_kgw_d0_g25`):
 
 | run | δ | answers scored | mean z | detected (z>4) | AUC vs δ=0 |
 |---|---|---|---|---|---|
@@ -85,9 +97,10 @@ Results (`python detect.py runs/gen_kgw_d*_g25 --null-run runs/gen_kgw_d0_g25`):
 - **Wrong key:** scoring the δ=2 run with a wrong key (`--key 42`) gives mean z ≈ 0.
 - **Longer answers:** among answers with at least 100 scored pairs, δ=2 is detected 95% of the time.
 
-These runs used batch size 32. A rerun with the faster code (batch size 64, which gives different
-samples) will replace them as `runs/teacher_kgw_d{0,1,2,4}_g25/`. Use one set, not both.
-The data is committed to git for now and will move to Hugging Face later.
+- **1.7B teacher:** the same δ gives a weaker watermark. In a 64-prompt test at δ=2, mean z was 4.2 and 50% of answers
+  were detected (vs 5.5 and 68% for 360M): the larger model is more confident, so the bias changes fewer tokens.
+  So equal δ doesn't mean equal watermark strength across teachers.
+- **Truncation:** ~27% of 1.7B answers hit the 256-token limit (`finished: false`).
 
 ## Detecting the watermark in the student
 
@@ -137,9 +150,14 @@ jobs run with `HF_HUB_OFFLINE=1`, so nothing downloads inside a job):
 
 ```bash
 module load llm-r580-llamacpp/2026.10 && source ~/venvs/cs684/bin/activate
-hf download HuggingFaceTB/SmolLM2-360M-Instruct
+hf download HuggingFaceTB/SmolLM2-1.7B-Instruct --exclude "onnx/*"   # 3.2 GB; the ONNX exports add 17 GB we don't use
 python -c "from datasets import load_dataset; load_dataset('tatsu-lab/alpaca')"
 ```
+
+**Hugging Face token** (for uploading, and for downloading the private data repos): create a token at
+https://huggingface.co/settings/tokens (type **Write** to upload, **Read** is enough to download), then run
+`hf auth login` on the login node. If pasting into the hidden prompt fails with `400 Bad Request`, the paste added
+invisible characters; type or paste it again. Never put the token in the code or in git.
 
 **Copy the code to Cook** (from the laptop; `git pull` on Cook works too):
 
@@ -152,21 +170,43 @@ rsync -av --delete --exclude .git --exclude runs --exclude logs ./ cook:~/dp-rad
 ```bash
 cd ~/dp-radioactivity && mkdir -p logs
 for d in 0 1 2 4; do
-  sbatch --exclude=cook033 --job-name=teacher_d$d teacher/generate.sbatch \
-    --run-dir runs/teacher_kgw_d${d}_g25 --delta $d
+  sbatch --job-name=teacher_d$d teacher/generate.sbatch \
+    --run-dir runs/teacher_smollm2-1.7b_kgw_d${d}_g25 --delta $d --n-prompts 20000
 done
 ```
+
+20,000 prompts take about 5 GPU-hours per run (~4 chained jobs of 1h25m each, see "Resuming").
+
+**Upload a finished run** (login node; creates the private repo if it doesn't exist, re-running updates it):
+
+```bash
+python upload.py runs/teacher_smollm2-1.7b_kgw_d2_g25 --repo sraghunathan21/smollm2-1.7b-instruct-kgw-delta2
+```
+
+It uploads `generations.jsonl`, `config.json`, `scores.jsonl` and `summary.json` (if `detect.py` was run), plus a
+dataset card. **Download a run** into the run-folder layout that `detect.py` and `student/train.py --data` expect:
+
+```bash
+hf download sraghunathan21/smollm2-1.7b-instruct-kgw-delta2 --repo-type dataset \
+  --local-dir runs/teacher_smollm2-1.7b_kgw_d2_g25
+```
+
+or load the answers only with `datasets.load_dataset("sraghunathan21/smollm2-1.7b-instruct-kgw-delta2", split="train")`.
 
 `teacher/generate.py --help` lists all flags (`--n-prompts`, `--gamma`, `--key`, `--batch-size`, ...).
 
 **Monitoring and copying back:**
 
 - `squeue -u $USER` shows the queue.
-- `tail -f logs/teacher_d2-<jobid>.out` follows a log. It shows the GPU name, then one line per batch with tok/s and ms/step.
+- `tail -f logs/teacher_d2-<jobid>.out` follows a log. It shows the GPU name, then one line per batch with tok/s,
+  ms/step and peak GPU memory.
 - `rsync -av --exclude .lock cook:~/dp-radioactivity/runs/ ./runs/` copies the results back to the laptop.
 
 **Resuming:** answers are appended one batch at a time.
-- **Restart:** a restarted job skips finished prompts. 5 minutes before the time limit the job resubmits itself.
+- **Restart:** a restarted job skips finished prompts. 5 minutes before the time limit the job resubmits itself
+  (tested on Cook: a run interrupted twice gives the same answers as an uninterrupted one, no duplicates).
+- **Crashes:** a job that dies for another reason (node failure, out of memory) doesn't resubmit itself. Submit the
+  same command again and it continues where it stopped.
 - **Done:** `DONE` marks a finished run.
 - **Changed settings:** restarting with different settings is refused. `--n-prompts` is the exception: raise it and
   delete `DONE` to extend a run, and earlier prompts stay the same.
@@ -174,7 +214,10 @@ done
 
 **Known issues:**
 - **Broken GPU:** GPU 3 on cook033 is broken (`nvidia-smi`: "Unknown Error"). A job assigned to it silently runs on CPU (~35 tok/s,
-  log shows `device: cpu`). Use `--exclude=cook033` until it's fixed.
+  log shows `device: cpu`). `generate.sbatch` excludes cook033 (in the script, so resubmitted jobs keep it).
 - **fp16:** don't use `--fp16` on these GPUs (GTX 1080 Ti / TITAN X are very slow at fp16); fp32 is the default.
-- **Speed:** generation ran at ~200–330 tok/s at batch size 32. The current code caches green-list masks on the GPU
-  and uses batch size 64. The speedup is not measured yet.
+- **Memory (1.7B):** batch size 16 peaks at 10.0 GB of 11 GB on the batch with the longest Alpaca prompts (334 tokens);
+  most batches use ~8.5 GB. Batch 32 also ran but used 10.4 GB on short prompts, too close to the limit.
+  `generate.sbatch` sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` against fragmentation; occasional
+  `CUDACachingAllocator ... OOM` warnings in the log are retries, not failures.
+- **Speed (1.7B, GTX 1080 Ti):** ~100–180 tok/s, ~55 ms per step (~80 ms on batches with long prompts).
