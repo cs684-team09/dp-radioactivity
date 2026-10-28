@@ -172,7 +172,7 @@ print(score(token_ids, green))  # {'n_scored', 'n_green', 'z', 'p'}
 ## Data on Hugging Face
 
 Finished runs go to private Hugging Face dataset repos, one per run, made by `upload.py`
-(e.g. `sraghunathan21/eli5-1.7b-kgw-delta2`). A repo has `generations.jsonl` (all answers, the default config),
+(e.g. `cs684-team09/eli5-1.7b-kgw-delta2`). A repo has `generations.jsonl` (all answers, the default config),
 `train.jsonl` (filtered, config `"train"`), `config.json`, `filter_log.json`, and detection results if present.
 
 **Automatic uploads while generating:** submit with `HF_REPO` set and every job uploads its run when it ends
@@ -181,21 +181,23 @@ progress ("in progress, N of 20000 answers"). Answers are appended in question o
 can start on the first N while generation continues.
 
 ```bash
-sbatch --export=ALL,HF_REPO=sraghunathan21/eli5-1.7b-kgw-delta2 --job-name=eli5_d2 teacher/generate.sbatch \
+sbatch --export=ALL,HF_REPO=cs684-team09/eli5-1.7b-kgw-delta2 --job-name=eli5_d2 teacher/generate.sbatch \
   --run-dir runs/eli5_1.7b_kgw_d2_g25 --delta 2 --n-prompts 20000
 ```
 
 Manually (login node or laptop; `--partial` for an unfinished run):
 
 ```bash
-python upload.py runs/eli5_1.7b_kgw_d2_g25 --repo sraghunathan21/eli5-1.7b-kgw-delta2   # creates the repo if needed
-hf download sraghunathan21/eli5-1.7b-kgw-delta2 --repo-type dataset --local-dir runs/eli5_1.7b_kgw_d2_g25
+python upload.py runs/eli5_1.7b_kgw_d2_g25 --repo cs684-team09/eli5-1.7b-kgw-delta2   # creates the repo if needed
+hf download cs684-team09/eli5-1.7b-kgw-delta2 --repo-type dataset --local-dir runs/eli5_1.7b_kgw_d2_g25
 ```
 
-or `datasets.load_dataset("sraghunathan21/eli5-1.7b-kgw-delta2", "train", split="train")`.
+or `datasets.load_dataset("cs684-team09/eli5-1.7b-kgw-delta2", split="train")` for all answers so far
+(`"train"` as the second argument for the filtered set, once `teacher/filter.py` has run).
 
-**Access:** private repos in a personal namespace are only visible to their owner. For teammates to download
-(or upload), the repos need to live in a Hugging Face organization the team belongs to (not set up yet).
+**Access:** the repos are private to the `cs684-team09` Hugging Face organization: members can see them, nobody else.
+To download, join the org, create your own token (Read is enough) and run `hf auth login`. To upload, the token needs
+write and repo-creation permissions on `cs684-team09` (fine-grained tokens: "Org permissions").
 
 **Pilot runs (360M teacher, Alpaca, 200 prompts):** the earlier `runs/gen_kgw_d{0,1,2,4}_g25/` are still in git
 because `student/TESTING_ON_COOK.md` uses them. They use the old format (`id`, `prompt`, `response`, `n_tokens`,
@@ -225,7 +227,7 @@ invisible characters; paste it again. Never put the token in the code or in git.
 ```bash
 cd ~/dp-radioactivity && mkdir -p logs
 for d in 0 1 2 4; do
-  sbatch --export=ALL,HF_REPO=sraghunathan21/eli5-1.7b-kgw-delta$d --job-name=eli5_d$d teacher/generate.sbatch \
+  sbatch --export=ALL,HF_REPO=cs684-team09/eli5-1.7b-kgw-delta$d --job-name=eli5_d$d teacher/generate.sbatch \
     --run-dir runs/eli5_1.7b_kgw_d${d}_g25 --delta $d --n-prompts 20000
 done
 ```

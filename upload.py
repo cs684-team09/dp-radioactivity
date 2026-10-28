@@ -49,7 +49,7 @@ EOS stripped). `train.jsonl` has the answers that passed teacher/filter.py, in t
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("run_dir")
-    p.add_argument("--repo", required=True, help="e.g. sraghunathan21/SmolLM2-1.7B-Instruct-kgw-delta0")
+    p.add_argument("--repo", required=True, help="e.g. cs684-team09/eli5-1.7b-kgw-delta2")
     p.add_argument("--public", action="store_true", help="make a new repo public (default: private)")
     p.add_argument("--partial", action="store_true", help="allow a run that isn't finished (no DONE marker)")
     args = p.parse_args()
