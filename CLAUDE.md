@@ -9,6 +9,23 @@ distillation, and watermark radioactivity. The direction may drift from the prop
 - When asked "how should we…", propose and discuss. Write code only when explicitly asked.
 - No uv/conda/Hydra or other frameworks unless the team decides to add them. Scripts take plain `argparse` flags.
 
+## Current experiment (details in README.md)
+- Teacher SmolLM2-1.7B-Instruct answers ELI5 questions with a KGW watermark at δ = 0, 1, 2, 4 (0 = control);
+  student SmolLM2-360M-Instruct is fine-tuned with DP-SGD on those answers; we test if the watermark shows up in it.
+- `config.py` is the single source of truth for the system prompt, `build_messages`, decoding, watermark params,
+  length limits and seed (42). Import it in every script (generation, training, evaluation); never redefine these
+  values or build chat messages another way. Changing one means regenerating everything downstream.
+- Questions: `prep_eli5.py` → `data/eli5/eval_heldout.jsonl` (1,000, never train on them) and `pool.jsonl`
+  (generation uses its first `--n-prompts`, 20,000 for now). Deterministic; md5s are in the README.
+- Teacher runs: `runs/eli5_1.7b_kgw_d{δ}_g25/`, rows `{question_id, question, answer, num_answer_tokens,
+  finished_with_eos, token_ids}`. `teacher/filter.py` writes `train.jsonl` per run: the same questions in the same
+  order for every δ; nested training subsets are its first k lines. Students train on `train.jsonl`, not
+  `generations.jsonl`.
+- The KGW green lists depend on SmolLM2 token ids: score students on their own `token_ids` with `detect.py`/`kgw.py`.
+- Data goes to private Hugging Face dataset repos via `upload.py`, not to git (`runs/` and `data/` are gitignored).
+  The old `runs/gen_kgw_*` (360M teacher, Alpaca, old row format) are a pilot only; don't mix them with ELI5 runs.
+- Never start a second job on a run dir another job (or teammate) is writing; check `squeue` and the run's `.lock`.
+
 ## Compute
 - Main compute: UMass **Cook** Slurm cluster (`ssh cook`; guide: `Cook GPU Cluster Quick Guide.pdf`).
   Colab and Thinking Machines **Tinker** (credits) may also be used.
@@ -20,6 +37,11 @@ distillation, and watermark radioactivity. The direction may drift from the prop
   If `module` isn't found inside a job, run `. /etc/profile` first.
 - Cook rules: no compute on the login node, always `--ntasks=1`, don't touch `CUDA_VISIBLE_DEVICES`,
   download models/datasets once to `~` from the login node (never per job).
+- Cook gotchas: GPU 3 on cook033 is broken (jobs silently fall back to CPU; sbatch scripts should
+  `#SBATCH --exclude=cook033` in the script itself, since self-resubmits drop command-line options).
+  SmolLM2-1.7B fp32 with 512 new tokens fits batch 12 (9.4 GB), not 16. Set
+  `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. GTX 1080 Ti / TITAN X are very slow at fp16: use fp32.
+  `hf download` with `--exclude "onnx/*"` (SmolLM2 repos ship ~17 GB of ONNX files).
 - Tinker exposes no per-example gradients, so DP-SGD runs on Cook/Colab (Opacus), not Tinker.
 
 ## Jobs get killed after ~1.5–2h: everything must be resumable

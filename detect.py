@@ -37,10 +37,11 @@ def score_run(run, args):
             r = json.loads(line)
         except json.JSONDecodeError:  # half-written last line of a running job
             continue
-        if r["id"] in seen:
+        qid = r["question_id"] if "question_id" in r else r["id"]  # older runs and student/generate.py use "id"
+        if qid in seen:
             continue
-        seen.add(r["id"])
-        rows.append({"id": r["id"], **score(r["token_ids"], green)})
+        seen.add(qid)
+        rows.append({"question_id": qid, **score(r["token_ids"], green)})
     return cfg, rows
 
 

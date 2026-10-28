@@ -11,9 +11,11 @@
 #SBATCH --exclude=cook033  # a broken GPU there makes jobs fall back to CPU; here so resubmitted jobs keep it
 
 # Usage (from the repo root on Cook, after `mkdir -p logs`):
-#   sbatch --job-name=teacher_d2 teacher/generate.sbatch --run-dir runs/teacher_kgw_d2_g25 --delta 2
+#   sbatch --job-name=eli5_d2 teacher/generate.sbatch --run-dir runs/eli5_1.7b_kgw_d2_g25 --delta 2
 # All arguments go to teacher/generate.py. 5 min before the time limit the job resubmits itself with
 # the same arguments; generate.py resumes from generations.jsonl and stops once DONE exists.
+# With HF_REPO set (sbatch --export=ALL,HF_REPO=<user>/<repo> ...), every job uploads the run with
+# upload.py --partial when it ends, so Hugging Face is at most one job behind. Resubmits inherit HF_REPO.
 
 . /etc/profile
 module purge
@@ -24,11 +26,21 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True  # the growing KV cache 
 
 echo "job $SLURM_JOB_ID on $(hostname), commit $(git rev-parse HEAD 2>/dev/null || echo unknown), args: $*"
 
+run_dir() {
+    while [ $# -gt 0 ]; do [ "$1" = --run-dir ] && { echo "$2"; return; }; shift; done
+}
+
+upload() {  # before resubmitting, so the next job isn't appending while the file uploads
+    [ -n "$HF_REPO" ] || return 0
+    HF_HUB_OFFLINE=0 python upload.py "$(run_dir "$@")" --repo "$HF_REPO" --partial || echo "upload failed"
+}
+
 resubmit() {
     echo "time limit near, resubmitting"
-    sbatch --job-name="$SLURM_JOB_NAME" "$SLURM_SUBMIT_DIR/teacher/generate.sbatch" "$@"
     kill -TERM "$PID"
     wait "$PID"
+    upload "$@"
+    sbatch --job-name="$SLURM_JOB_NAME" "$SLURM_SUBMIT_DIR/teacher/generate.sbatch" "$@"
     exit 0
 }
 trap 'resubmit "$@"' USR1
@@ -36,3 +48,4 @@ trap 'resubmit "$@"' USR1
 python -m teacher.generate "$@" &
 PID=$!
 wait "$PID"
+upload "$@"
