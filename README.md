@@ -199,6 +199,11 @@ or `datasets.load_dataset("cs684-team09/eli5-1.7b-kgw-delta2", split="train")` f
 To download, join the org, create your own token (Read is enough) and run `hf auth login`. To upload, the token needs
 write and repo-creation permissions on `cs684-team09` (fine-grained tokens: "Org permissions").
 
+**Student results:** a finished student run goes to a private *model* repo (the LoRA adapter, plus `eval/` and
+`eval_base/` with the answers and detection scores if present; checkpoints are never uploaded), from the login node or
+laptop: `python upload.py runs/student_d2_eps3_seed0 --repo cs684-team09/student-d2-eps3`. The card lists the teacher
+data, privacy setting, training settings and the scores.
+
 **Student:** `student/train.py --data cs684-team09/eli5-1.7b-kgw-delta2` reads `train.jsonl` and `config.json` straight
 from the Hugging Face repo (or from a local run dir). Jobs run offline, so run
 `hf download <repo> --repo-type dataset` once on the login node and the job reads it from the cache. The run's

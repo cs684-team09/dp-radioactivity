@@ -15,8 +15,9 @@
 #     --run-dir runs/student_d2_eps3_seed0 --data cs684-team09/eli5-1.7b-kgw-delta2 --dp --epsilon 3
 # --data is a Hugging Face dataset repo (download it once on the login node: `hf download <repo> --repo-type
 # dataset`, jobs run offline) or a local run dir; it needs train.jsonl from teacher/filter.py.
-# All arguments go to student/train.py. 5 min before the time limit the job resubmits itself with
-# the same arguments and train.py gets SIGTERM, saves a checkpoint and exits; the new job resumes from it.
+# All arguments go to student/train.py. 5 min before the time limit the job sends train.py SIGTERM, waits until
+# it has saved a checkpoint and exited, and only then resubmits itself with the same arguments (the new job
+# would otherwise hit train.py's lock file); the new job resumes from the checkpoint.
 # --exclude=cook033 is here (not on the command line) so resubmitted jobs keep it: GPU 3 there is broken.
 
 . /etc/profile
@@ -29,9 +30,9 @@ echo "job $SLURM_JOB_ID on $(hostname), commit $(git rev-parse HEAD 2>/dev/null 
 
 resubmit() {
     echo "time limit near, resubmitting"
-    sbatch --job-name="$SLURM_JOB_NAME" "$SLURM_SUBMIT_DIR/student/train.sbatch" "$@"
     kill -TERM "$PID"
-    wait "$PID"
+    wait "$PID"  # train.py saves its checkpoint and exits; only then may the next job start
+    sbatch --job-name="$SLURM_JOB_NAME" "$SLURM_SUBMIT_DIR/student/train.sbatch" "$@"
     exit 0
 }
 trap 'resubmit "$@"' USR1
