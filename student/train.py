@@ -1,8 +1,11 @@
 """Student: LoRA fine-tune on teacher answers, optionally with DP-SGD (--dp, Opacus).
 
 Run from the repo root as `python -m student.train ...` (so the shared code imports).
-Trains on <data>/generations.jsonl: the prompt in the chat template, then the teacher's token_ids
-(+ EOS if the answer finished), with the loss on the answer tokens only.
+--data is a teacher run's Hugging Face dataset repo (e.g. cs684-team09/eli5-1.7b-kgw-delta2) or a local run dir.
+Either way it needs the filtered train.jsonl (teacher/filter.py) and config.json. Jobs run offline: download the
+repo once on the login node (`hf download <repo> --repo-type dataset`) and the job reads it from the cache.
+Trains on train.jsonl: the prompt from config.render, then the teacher's token_ids (+ EOS if the answer
+finished), with the loss on the answer tokens only. An example longer than --max-len stops the run, never truncates.
 
 Batches are Poisson-sampled for DP and non-DP alike: at each step every example joins with probability
 batch_size / N, so a batch's size varies around --batch-size. Step k's batch depends only on (seed, k),
@@ -23,9 +26,12 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from huggingface_hub import hf_hub_download
+from huggingface_hub.utils import HfHubHTTPError, LocalEntryNotFoundError
 from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+import config
 from teacher.generate import git_commit
 
 # Args that don't change the result: a resumed run may differ from config.json on these.
@@ -35,8 +41,9 @@ FREE = {"run_dir", "ckpt_minutes", "log_every", "git_commit", "noise_multiplier"
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run-dir", required=True)
-    p.add_argument("--data", required=True, help="teacher run dir with generations.jsonl and config.json")
-    p.add_argument("--model", default="HuggingFaceTB/SmolLM2-360M-Instruct")
+    p.add_argument("--data", required=True,
+                   help="teacher run with train.jsonl and config.json: a Hugging Face dataset repo or a local dir")
+    p.add_argument("--model", default=config.STUDENT)
     p.add_argument("--epochs", type=float, default=3.0)
     p.add_argument("--batch-size", type=int, default=32, help="expected examples per step")
     p.add_argument("--micro-batch-size", type=int, default=8, help="examples per forward pass (memory only)")
@@ -47,7 +54,8 @@ def parse_args():
     p.add_argument("--lora-alpha", type=int, default=32)
     p.add_argument("--lora-dropout", type=float, default=0.05)
     p.add_argument("--lora-targets", default="q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj")
-    p.add_argument("--max-len", type=int, default=512, help="prompt + answer tokens; longer is truncated")
+    p.add_argument("--max-len", type=int, default=config.MAX_SEQ_LEN,
+                   help="prompt + answer + EOS tokens; a longer example stops the run")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--dp", action="store_true", help="train with DP-SGD")
     p.add_argument("--epsilon", type=float, default=3.0, help="DP target epsilon after all steps")
@@ -59,22 +67,36 @@ def parse_args():
     return p.parse_args()
 
 
-def load_examples(data_dir, tok, max_len):
-    """(token ids, prompt length) per answer, prompt formatted exactly as in teacher/generate.py."""
-    examples, seen = [], set()
-    for line in (data_dir / "generations.jsonl").read_text().splitlines():
-        try:
-            r = json.loads(line)
-        except json.JSONDecodeError:  # half-written last line of a running job
+def fetch(source, name):
+    """Path of `name` in a local run dir, or in a Hugging Face dataset repo (cached, so offline jobs work)."""
+    if Path(source).is_dir():
+        path = Path(source) / name
+        if not path.exists():
+            raise SystemExit(f"{path} not found")
+        return path
+    try:
+        return Path(hf_hub_download(source, name, repo_type="dataset"))
+    except (HfHubHTTPError, LocalEntryNotFoundError) as e:
+        raise SystemExit(f"{source} is not a local dir and {name} could not be fetched from Hugging Face "
+                         f"(not logged in or not in the org? not downloaded yet on the login node?): {e}")
+
+
+def load_examples(train_path, tok, max_len):
+    """(token ids, prompt length) per answer, prompt rendered by config.render exactly as in teacher/generate.py."""
+    examples, seen, too_long = [], set(), []
+    for line in train_path.read_text().splitlines():
+        r = json.loads(line)
+        if r["question_id"] in seen:
             continue
-        if r["id"] in seen:
-            continue
-        seen.add(r["id"])
-        text = tok.apply_chat_template([{"role": "user", "content": r["prompt"]}], tokenize=False,
-                                       add_generation_prompt=True)
-        prompt = tok(text, add_special_tokens=False).input_ids
-        answer = r["token_ids"] + ([tok.eos_token_id] if r["finished"] else [])
-        examples.append(((prompt + answer)[:max_len], len(prompt)))
+        seen.add(r["question_id"])
+        prompt = tok(config.render(tok, r["question"]), add_special_tokens=False).input_ids
+        ids = prompt + r["token_ids"] + ([tok.eos_token_id] if r["finished_with_eos"] else [])
+        if len(ids) > max_len:
+            too_long.append(len(ids))
+        examples.append((ids, len(prompt)))
+    if too_long:
+        raise SystemExit(f"{len(too_long)} of {len(examples)} examples are longer than --max-len {max_len} "
+                         f"(longest {max(too_long)}): truncating would cut off the answer's end, so stopping")
     return examples
 
 
@@ -126,18 +148,21 @@ def main():
         tok.pad_token = tok.eos_token
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float32).to(device)
 
-    data = Path(args.data)
-    teacher = json.loads((data / "config.json").read_text())
+    teacher = json.loads(fetch(args.data, "config.json").read_text())
     if teacher["vocab_size"] != model.config.vocab_size:
         raise SystemExit(f"teacher vocab {teacher['vocab_size']} != student vocab {model.config.vocab_size}: "
                          "the watermark is defined over teacher token ids, use a student with the same tokenizer")
-    examples = load_examples(data, tok, args.max_len)
+    config.check_tokenizers(AutoTokenizer.from_pretrained(teacher["model"]), tok)
+    train_path = fetch(args.data, "train.jsonl")
+    examples = load_examples(train_path, tok, args.max_len)
     n = len(examples)
     q = args.batch_size / n
     total_steps = math.ceil(args.epochs * n / args.batch_size)
 
     cfg = {k: v for k, v in vars(args).items() if k != "run_dir"}
-    cfg.update(n_examples=n, sample_rate=q, total_steps=total_steps,
+    # For a Hugging Face repo the snapshot folder is named after the commit, so a resume can't silently use newer data.
+    cfg.update(data_revision=None if Path(args.data).is_dir() else train_path.parent.name,
+               n_examples=n, sample_rate=q, total_steps=total_steps,
                teacher={k: teacher.get(k) for k in ["model", "delta", "gamma", "key", "vocab_size", "git_commit"]})
     cfg_path = run / "config.json"
     if cfg_path.exists():

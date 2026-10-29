@@ -1,10 +1,11 @@
 """Student: answer held-out prompts with a trained student (base model + LoRA adapter), no watermark.
 
 Run from the repo root as `python -m student.generate ...`.
---prompts is a jsonl file with one {"id", "prompt"} per line (extra fields are ignored). Writes
-<out-dir>/generations.jsonl in the teacher's format, appending one batch at a time and skipping finished
-prompts on restart, and <out-dir>/config.json with the teacher's watermark settings, so it can be scored with
-`python detect.py <out-dir> --null-run <out-dir of the student trained on delta=0 data>`.
+--prompts is a jsonl file with one {"question_id", "question"} per line, by default the held-out ELI5 questions
+made by prep_eli5.py. Prompts, sampling and the answer length limit come from config.py, as for the teacher; no
+watermark is applied. Writes <out-dir>/generations.jsonl in the teacher's format, appending one batch at a time
+and skipping finished prompts on restart, and <out-dir>/config.json with the teacher's watermark settings, so it
+can be scored with `python detect.py <out-dir> --null-run <out-dir of the student trained on delta=0 data>`.
 --base-only skips the adapter: the student before fine-tuning, a control.
 """
 import argparse
@@ -18,6 +19,7 @@ from peft import PeftModel
 from transformers import (AutoModelForCausalLM, AutoTokenizer, GenerationConfig, LogitsProcessorList,
                           TemperatureLogitsWarper, TopPLogitsWarper)
 
+import config
 from teacher.generate import git_commit, load_done_ids
 
 # Settings that change the outputs: a resumed run must match the existing config.json on these.
@@ -28,13 +30,14 @@ FIXED = ["model", "train_run", "base_only", "prompts", "temperature", "top_p", "
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--train-run", required=True, help="student run dir from student/train.py")
-    p.add_argument("--prompts", required=True, help="held-out prompts, jsonl with id and prompt")
+    p.add_argument("--prompts", default="data/eli5/eval_heldout.jsonl",
+                   help='held-out questions, jsonl with {"question_id", "question"}')
     p.add_argument("--out-dir", help="default: <train-run>/eval, or <train-run>/eval_base with --base-only")
     p.add_argument("--n-prompts", type=int, help="use only the first n prompts (default: all)")
     p.add_argument("--base-only", action="store_true", help="don't load the adapter")
-    p.add_argument("--temperature", type=float, default=0.7)
-    p.add_argument("--top-p", type=float, default=0.95)
-    p.add_argument("--max-new-tokens", type=int, default=256)
+    p.add_argument("--temperature", type=float, default=config.TEMPERATURE)
+    p.add_argument("--top-p", type=float, default=config.TOP_P)
+    p.add_argument("--max-new-tokens", type=int, default=config.MAX_NEW_TOKENS)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--seed", type=int, default=0)
     return p.parse_args()
@@ -46,9 +49,9 @@ def load_prompts(path, n):
         if not line.strip():
             continue
         r = json.loads(line)
-        if r["id"] not in seen:
-            seen.add(r["id"])
-            prompts.append((r["id"], r["prompt"]))
+        if r["question_id"] not in seen:
+            seen.add(r["question_id"])
+            prompts.append((r["question_id"], r["question"]))
     return prompts[:n]
 
 
@@ -104,7 +107,7 @@ def main():
     stop_ids = {tok.eos_token_id, tok.pad_token_id}
 
     gen_path = out / "generations.jsonl"
-    done = load_done_ids(gen_path)
+    done = load_done_ids(gen_path, key="question_id")
     prompts = load_prompts(args.prompts, args.n_prompts)
     batches = [prompts[i:i + args.batch_size] for i in range(0, len(prompts), args.batch_size)]
     print(f"{len(done)}/{len(prompts)} prompts already done", flush=True)
@@ -115,20 +118,20 @@ def main():
                 continue
             t0 = time.time()
             torch.manual_seed(args.seed * 1_000_003 + b)  # same batch -> same samples after a restart
-            texts = [tok.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
-                                             add_generation_prompt=True) for _, p in batch]
+            texts = [config.render(tok, q) for _, q in batch]
             enc = tok(texts, return_tensors="pt", padding=True, add_special_tokens=False).to(device)
             with torch.no_grad():
                 seqs = model.generate(**enc, logits_processor=processors)
             lines = []
-            for (i, prompt), ids in zip(batch, seqs[:, enc.input_ids.shape[1]:].tolist()):
+            for (i, question), ids in zip(batch, seqs[:, enc.input_ids.shape[1]:].tolist()):
                 if i in done:
                     continue
                 end = next((k for k, t in enumerate(ids) if t in stop_ids), None)
                 ids = ids if end is None else ids[:end]
-                lines.append(json.dumps({"id": i, "prompt": prompt,
-                                         "response": tok.decode(ids, skip_special_tokens=True),
-                                         "token_ids": ids, "n_tokens": len(ids), "finished": end is not None}))
+                lines.append(json.dumps({"question_id": i, "question": question,
+                                         "answer": tok.decode(ids, skip_special_tokens=True),
+                                         "num_answer_tokens": len(ids), "finished_with_eos": end is not None,
+                                         "token_ids": ids}))
                 done.add(i)
             f.write("".join(line + "\n" for line in lines))
             f.flush()

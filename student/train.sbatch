@@ -12,7 +12,9 @@
 
 # Usage (from the repo root on Cook, after `mkdir -p logs`):
 #   sbatch --job-name=student_d2_eps3 student/train.sbatch \
-#     --run-dir runs/student_d2_eps3_seed0 --data runs/teacher_kgw_d2_g25 --dp --epsilon 3
+#     --run-dir runs/student_d2_eps3_seed0 --data cs684-team09/eli5-1.7b-kgw-delta2 --dp --epsilon 3
+# --data is a Hugging Face dataset repo (download it once on the login node: `hf download <repo> --repo-type
+# dataset`, jobs run offline) or a local run dir; it needs train.jsonl from teacher/filter.py.
 # All arguments go to student/train.py. 5 min before the time limit the job resubmits itself with
 # the same arguments and train.py gets SIGTERM, saves a checkpoint and exits; the new job resumes from it.
 # --exclude=cook033 is here (not on the command line) so resubmitted jobs keep it: GPU 3 there is broken.

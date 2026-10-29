@@ -199,9 +199,15 @@ or `datasets.load_dataset("cs684-team09/eli5-1.7b-kgw-delta2", split="train")` f
 To download, join the org, create your own token (Read is enough) and run `hf auth login`. To upload, the token needs
 write and repo-creation permissions on `cs684-team09` (fine-grained tokens: "Org permissions").
 
-**Pilot runs (360M teacher, Alpaca, 200 prompts):** the earlier `runs/gen_kgw_d{0,1,2,4}_g25/` are still in git
-because `student/TESTING_ON_COOK.md` uses them. They use the old format (`id`, `prompt`, `response`, `n_tokens`,
-`finished`) and the old setup (no system prompt, 256 tokens), so don't mix them with the ELI5 runs.
+**Student:** `student/train.py --data cs684-team09/eli5-1.7b-kgw-delta2` reads `train.jsonl` and `config.json` straight
+from the Hugging Face repo (or from a local run dir). Jobs run offline, so run
+`hf download <repo> --repo-type dataset` once on the login node and the job reads it from the cache. The run's
+`config.json` records the data's commit (`data_revision`). `student/generate.py` answers
+`data/eli5/eval_heldout.jsonl` (made by `prep_eli5.py`) with the same prompt and sampling as the teacher, no watermark.
+
+**Pilot runs (360M teacher, Alpaca, 200 prompts):** the earlier `runs/gen_kgw_d{0,1,2,4}_g25/` are still in git.
+They use the old format (`id`, `prompt`, `response`, `n_tokens`, `finished`) and the old setup (no system prompt,
+256 tokens), so don't mix them with the ELI5 runs; `student/train.py` can no longer read them.
 
 ## Running on Cook
 
