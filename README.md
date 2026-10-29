@@ -132,6 +132,14 @@ python detect.py runs/eli5_1.7b_kgw_d{0,1,2,4}_g25 --null-run runs/eli5_1.7b_kgw
 prints mean/median z, the share detected at z > 4, and ROC-AUC against the δ=0 run, and writes
 `scores.jsonl` / `summary.json` into each run. `--min-tokens` skips answers with fewer scored pairs (default 16).
 
+It also prints a **pooled** z and p-value (`pool z`, `pool p`; `pooled_*` in `summary.json`): one z-test over the unique
+(previous token, token) pairs of all scored answers together, each pair counted once across the whole run. A weak
+watermark that no single answer shows can still be significant over many answers; the controls (δ=0 student, wrong
+key, untrained student) should give a pooled z near 0.
+`--min-answer-tokens N` leaves answers shorter than N tokens out of every summary statistic (default 0 = none; use
+200, `config.MIN_ANSWER_TOKENS`, for student answers, the same for all students and controls). `scores.jsonl` keeps
+all answers (with `num_answer_tokens`), and the table and `summary.json` (`n_skipped_short`) say how many were left out.
+
 **Scoring a student:** the green lists are defined over SmolLM2 token ids, so score the student's own `token_ids`
 (same tokenizer). Write its answers in the same `generations.jsonl` format with a `config.json` holding the teacher's
 `{"delta", "gamma", "key", "vocab_size"}`, then `python detect.py runs/student_d2 --null-run runs/student_d0`.
@@ -146,8 +154,6 @@ print(score(token_ids, green))  # {'n_scored', 'n_green', 'z', 'p'}
 
 - **Held-out questions:** evaluate students on `data/eli5/eval_heldout.jsonl` only.
 - **Controls:** the student trained on δ=0 data, and any student scored with a wrong key, should give z ≈ 0.
-- **Not implemented yet:** the aggregate (pooled) p-value over all answers, and the ≥ 200-token rule for scoring
-  student answers.
 
 ## Pilot results (first 480 questions, all four δ)
 
