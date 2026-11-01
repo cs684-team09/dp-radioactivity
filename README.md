@@ -9,6 +9,504 @@ CS684 team project: does a KGW text watermark survive distillation into a studen
 This README covers the **teacher** side: question sets, generation, filtering and watermark detection.
 The student side (DP-SGD training) is in `student/`.
 
+## Phase 1: experiment recipes and pinned inputs
+
+`experiments.py` expands JSON recipes into individual saved configurations. It does not submit Cook jobs or run a
+whole recipe. Phase 2 adds individual training with mechanisms/snapshots/validation and `mix_data.py`; Phase 3 adds
+evaluation, evidence curves, aggregation, and completed-artifact uploads. Phase 4 adds frozen assignments and one
+sequential Cook worker per person. Actual Cook continuation/connectivity still require the opt-in smoke below.
+
+Preview the examples without ML packages, network access, or GPU allocation:
+
+```bash
+python experiments.py expand experiments/specs/core.json
+python experiments.py expand experiments/specs/core.json --seed 0
+python experiments.py expand experiments/specs/mechanisms.json
+python experiments.py expand experiments/specs/mixtures.json
+```
+
+The example core recipe expands to **24** runs: two datasets × four training settings × three seeds. Counts are
+computed from the lists: adding a fourth DP epsilon alongside standard training gives **30** runs. Select a single
+configuration with `--run-id <printed-id>`. Mechanism modes are implemented in Phase 2. Mixture recipe inputs must
+point to actual datasets built with `mix_data.py` and, for shared use, published at pinned HF revisions.
+
+Each recipe contains `student` and `teacher` model references, a `datasets` list with pinned input files and watermark
+metadata, a `training` list, `seeds`, and `generation` settings. `training_defaults`, `detection`, `validation`,
+`snapshot_epochs`, and `output_repo_prefix` are optional. Unknown fields are rejected to catch misspellings. Model,
+prompt, decoding, and training defaults are resolved explicitly into each saved configuration.
+
+Replace every `REPLACE_*` repository/revision with the actual input location and a **full 40-character commit SHA**.
+Existing teacher dataset repository names in the examples come from this project's workflow; their exact revisions
+must be supplied. Question, clean-validation, and mixed-data repositories still need to be identified/prepared.
+Preview permits visibly unresolved revisions; validating or saving refuses them:
+
+```bash
+python experiments.py expand experiments/specs/core.json --validate-inputs
+python experiments.py expand experiments/specs/core.json --write-manifests runs/manifests
+```
+
+`--validate-inputs` checks reference syntax and pins, not remote existence or access, and does not download anything.
+For local recipe fixtures, use `{"path": "relative/train.jsonl"}`; relative paths resolve beside the recipe. Local
+file contents are hashed. CLI reference files follow the same rule. Duplicate question IDs and invalid JSONL rows
+are errors rather than silently discarded examples.
+
+Saved configurations use this layout:
+
+```text
+runs/manifests/<run-id>/training.json
+runs/manifests/<run-id>/plans/<plan-hash>.json
+```
+
+The immutable training record stores a full training hash. Each complete plan separately includes its generation
+and detection hashes, validation reference, requested snapshots, output destination, and Git provenance. Changing
+only detector budgets reuses both the training and generation identities. Changing generation sampling creates
+new generation/detection identities while retaining the model identity. Snapshot schedules, recipe names/labels,
+validation evaluation settings, and output destinations do not change training identity. Equivalent training
+configurations in different recipes have the same run ID. Changed preferences produce another immutable plan.
+
+Git commit and dirty status are recorded separately from these parameter hashes. Existing direct scripts permit a
+code change on restart and record the current commit; they do not promise identical behavior across code changes.
+Keep the same code commit for a scientific run. Phase 2 accepts an individual saved configuration with
+`student.train --manifest <plan.json>`; `experiments.py submit` executes frozen assigned plans through Phase 4.
+
+### HF references and direct CLIs
+
+All three input consumers accept a reference JSON file, for example `questions-ref.json`:
+
+```json
+{
+  "repo_id": "cs684-team09/REPLACE_QUESTION_DATA_REPO",
+  "revision": "REPLACE_WITH_FULL_COMMIT_SHA",
+  "filename": "eval_heldout.jsonl"
+}
+```
+
+Replace the placeholders before use. For student training, point to filtered `train.jsonl`; `config.json` is loaded
+from the **same pinned dataset commit** (`--data-config-filename` can select another metadata file). HF metadata
+filenames are relative to the repository root; local metadata filenames are relative to the training file's parent.
+
+```bash
+python -m teacher.generate --run-dir runs/teacher-d2 --prompts pool-ref.json --delta 2
+python -m student.train --run-dir runs/student-d2 --data training-ref.json --mode dp --epsilon 3 \
+  --validation validation-ref.json --eval-prompts questions-ref.json
+python -m student.generate --train-run runs/student-d2 --prompts questions-ref.json
+```
+
+Local JSONL files and local teacher directories still work. A bare HF repository now needs its exact revision:
+
+```bash
+python -m student.train --run-dir runs/student-d2 \
+  --data cs684-team09/eli5-1.7b-kgw-delta2 --data-revision "$DATA_COMMIT" --mode dp --epsilon 3 \
+  --validation validation-ref.json --eval-prompts questions-ref.json
+python -m teacher.generate --run-dir runs/teacher-d2 --delta 2 \
+  --prompts "$QUESTIONS_REPO" --prompts-revision "$QUESTIONS_COMMIT" --prompts-filename pool.jsonl
+```
+
+For fully pinned model loading, teacher generation accepts `--model-revision` and `--student-revision` (tokenizer
+check). Student training accepts `--model-revision` and `--teacher-model-revision`. Student evaluation reuses the
+model revision recorded by training. Existing model defaults remain usable; where available, the resolved model
+commit is recorded. Pin both model revisions explicitly for the actual experiments.
+
+Prepare each user's HF cache **once on the Cook login node**, using actual SHAs:
+
+```bash
+hf download HuggingFaceTB/SmolLM2-360M-Instruct --revision "$STUDENT_COMMIT"
+hf download HuggingFaceTB/SmolLM2-1.7B-Instruct --revision "$TEACHER_COMMIT" --exclude "onnx/*"
+hf download "$QUESTIONS_REPO" --repo-type dataset --revision "$QUESTIONS_COMMIT"
+hf download cs684-team09/eli5-1.7b-kgw-delta2 --repo-type dataset --revision "$DATA_COMMIT"
+```
+
+The helper passes the exact revision to `hf_hub_download` and uses offline cache-only loading when
+`HF_HUB_OFFLINE=1`. An unavailable revision fails rather than switching to another commit. See the
+[HF download API](https://huggingface.co/docs/huggingface_hub/package_reference/file_download) for cache/revision
+semantics. Each run also records input content digests; a later resume refuses changed recorded input contents.
+Older run configs adopt the newly added input metadata on their first restart; their previous content cannot be
+verified retrospectively.
+
+### Watermark boundary and tests
+
+`watermarks.py` supplies a small name lookup and generation/sequence/pooled detector interface. KGW delegates to
+the unchanged `kgw.py` masks, logits processor, and scorer. Teacher generation applies it before temperature/top-p.
+The existing `detect.py` table remains KGW-specific; the interface allows another algorithm to return different
+statistics later. No additional watermark algorithm is implemented in Phase 1.
+
+Run the focused offline tests with the normal project environment (torch, Transformers, PEFT, and HF Hub installed):
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Recipe/identity/basic data tests also work without ML dependencies; dependency-specific tests are explicitly skipped
+when packages are missing. No test downloads model weights or reads private HF repositories.
+
+## Phase 2: training, snapshots, and matched mixtures
+
+All training uses **AdamW**, with a configurable gradient mechanism:
+
+| Mode | Per-example clipping | Gaussian noise | Accounted privacy epsilon |
+|---|---|---|---|
+| `standard` | No | No | None |
+| `clip_only` | Yes | No | None: non-private ablation |
+| `noise_only` | No | Yes, matched to a full-DP reference | None: non-private ablation |
+| `dp` | Yes | Yes | Opacus RDP accountant |
+
+For `dp`, set `--epsilon`; for ablations, set `--matched-epsilon` to the full-DP target being compared. The reference
+uses the same training size, sample rate, duration, `--dp-delta`, and `--max-grad-norm`. The Gaussian standard deviation
+on the summed gradient is `reference_noise_multiplier * max_grad_norm`. All modes divide the accumulated sum by the
+**expected** batch size, not the sampled batch size; noise is added once per logical batch, after microbatch accumulation.
+Clipping uses a single per-example norm over all trainable adapter parameters. Numerical tests compare this update
+with Opacus's clipped optimizer.
+
+`--max-grad-norm` now controls per-example clipping and the reference noise scale. Standard training defaults to no
+clipping. To reproduce the old non-private batch-clipping behavior, explicitly pass `--global-max-grad-norm 1`.
+Global clipping is standard-only so it does not obscure the clipping/noise ablations. `--dp` remains a deprecated
+alias for `--mode dp`; conflicting mode flags are rejected. Phase 1/older recovery checkpoints cannot safely resume
+under these changed mechanisms: use a new run directory. Existing adapters remain usable for generation.
+
+Opacus supplies per-example gradients in clipped modes and calibrates/accountants the full-private mode. If a
+trainable parameter has missing or malformed per-example gradients, training fails rather than dropping it.
+An empty Poisson batch still executes AdamW with a zero sum plus the configured noise; full DP accounts for that
+logical step. Noise uses its own saved Torch generator, separate from dropout and deterministic batch selection.
+
+Install extras in the Cook venv without reinstalling the cluster's torch:
+
+```bash
+pip install --no-deps opacus opt_einsum scipy
+```
+
+### Clean validation and held-out separation
+
+New training runs require both `--validation` and `--eval-prompts`, accepting local JSONL or pinned reference JSON.
+Validation rows require `question_id`, `question`, and a nonempty clean `answer`. Saved `token_ids` may be supplied;
+otherwise reference answer text is tokenized. Training always uses the teacher's saved token IDs.
+`--eval-prompts` is read only to check split separation; this phase does not generate evaluation answers.
+
+Training, validation, and evaluation must be disjoint by ID and normalized question text. The current `prep_eli5.py`
+does not supply clean validation answers: prepare/pin those separately. Validation is answer-token-weighted NLL,
+excluding prompt and padding loss and including the EOS target for complete answers. Long examples cause an error
+instead of target truncation. Validation runs under no-grad/eval mode and restores Python, NumPy, CPU/CUDA RNG and
+training mode. Validation must be public or otherwise outside the claimed training privacy scope; no early stopping
+or schedule adaptation uses its results.
+
+Example single-run commands (replace inputs and model revisions with actual pinned values):
+
+```bash
+python -m student.train --run-dir runs/d2-standard --data training-ref.json \
+  --mode standard --validation validation-ref.json --eval-prompts questions-ref.json \
+  --snapshot-epochs 1 2 --model-revision "$STUDENT_COMMIT" --teacher-model-revision "$TEACHER_COMMIT"
+
+python -m student.train --run-dir runs/d2-eps3 --data training-ref.json \
+  --mode dp --epsilon 3 --validation validation-ref.json --eval-prompts questions-ref.json \
+  --snapshot-epochs 1 2 --model-revision "$STUDENT_COMMIT" --teacher-model-revision "$TEACHER_COMMIT"
+
+python -m student.train --run-dir runs/d2-clip --data training-ref.json \
+  --mode clip_only --matched-epsilon 3 --validation validation-ref.json --eval-prompts questions-ref.json
+
+python -m student.train --run-dir runs/d2-noise --data training-ref.json \
+  --mode noise_only --matched-epsilon 3 --validation validation-ref.json --eval-prompts questions-ref.json
+```
+
+An individual complete Phase 1 plan already carries validation, evaluation prompts, and snapshot choices:
+
+```bash
+python -m student.train --run-dir runs/my-run --manifest runs/manifests/<run-id>/plans/<plan-hash>.json
+```
+
+Scientific CLI overrides of a manifest are rejected. A `training.json` record can also be passed, but then supply
+validation/evaluation inputs explicitly. The original recipe hash is retained as `training_hash`; an additional
+`execution_hash` covers actual input/teacher content, model identity, and implemented mechanism settings. Direct
+CLI runs derive both from the actual training setup. Validation/snapshot/logging choices do not alter training identity.
+Changing the in-training validation source during resume is refused to keep snapshot metrics interpretable.
+
+### Recovery and snapshots
+
+```text
+runs/<run>/
+  config.json
+  ckpt.pt                     atomic rotating recovery checkpoint
+  ckpt_prev.pt                previous recovery checkpoint
+  training_metrics.jsonl
+  snapshots/epoch-1/           adapter + metadata.json
+  snapshots/epoch-2/
+  adapter/                    final adapter + metadata.json
+  DONE
+```
+
+Recovery saves adapter, AdamW/scheduler state, step, RNGs including the noise generator, pinned sources, training
+identity, and the RDP accountant. A corrupt latest checkpoint falls back to the previous valid one; mismatched
+training identity is an error. Metrics beyond the recovered step and partial trailing metrics rows are discarded
+before deterministic replay. SIGTERM saves at a safe boundary. `--stop-after-step N` checkpoints and exits early for
+local smoke tests; remove that option to finish the same run. This does not change the calibrated total duration.
+
+Use `--snapshot-epochs` and/or `--snapshot-steps`. Requested epochs are expected Poisson passes (`step * batch_size / N`),
+not exact visits to each example. Snapshots contain independently loadable LoRA adapters and checksummed metadata,
+not optimizer state. They are committed by directory rename and cannot overwrite different weights. Adding a past
+snapshot after resuming beyond its step is refused. Final models are always validated and saved.
+
+The noise multiplier is fixed for the full planned duration. Metadata records actual cumulative epsilon at each
+milestone and the final achieved epsilon (calibration tolerance 0.01); ablations have no actual epsilon. Adding
+validation or snapshots does not change the optimization RNG trajectory. The accounting is for randomized
+example-level Poisson Gaussian adapter training under its assumptions; filtering/mixture construction, raw training
+losses, and validation metrics are not privatized. This reproducible research code uses seeded, non-cryptographic
+randomness and is not a production privacy deployment. Do not treat publishing its raw metrics or random seeds as
+an independently protected DP release.
+
+### Build watermarked-fraction datasets
+
+Use matched clean (`delta=0`) and watermarked teacher directories or pinned references. The builder loads tokenizers
+only, compares vocabularies/rendered prompts, checks token IDs, and writes a tokenizer fingerprint. It excludes
+validation/evaluation questions by ID/text, then selects one fixed-size paired question set. Nested prefixes of the
+same shuffled set receive watermarked answers, with explicit nearest-integer, half-up rounding.
+
+```bash
+python mix_data.py --clean clean-ref.json --watermarked watermarked-ref.json \
+  --size 10000 --fractions 0 0.25 0.5 1 --seed 42 \
+  --validation validation-ref.json --eval-prompts questions-ref.json --out-dir runs/mixtures
+```
+
+Each `wm-0pct`, `wm-25pct`, `wm-50pct`, and `wm-100pct` directory has `train.jsonl`, `config.json`,
+`mixture_manifest.json`, and `DONE`. Rows retain source label, original row index, and row digest; the manifest
+resolves labels to exact source revisions/content digests, selected-question identity, exclusions, and actual counts.
+All fractions have the same question IDs/order/total size. Existing output is checked and never silently replaced.
+The config describes the target watermark for detection, including for the 0% control.
+
+The existing uploader accepts these train-only mixture directories as private HF datasets:
+
+```bash
+python upload.py runs/mixtures/wm-25pct --repo cs684-team09/<chosen-mixture-repo>
+```
+
+This command publishes only when explicitly run. Put the resulting actual HF commit in `mixtures.json`, or use the
+local `train.jsonl` in development. Recipe expansion does not build or publish mixtures automatically.
+
+The Phase 2 test suite creates its own tiny Llama/tokenizer locally and runs all four modes, snapshot reloads,
+interruption/recovery, and mixture construction on CPU. No pretrained model downloads are needed:
+
+```bash
+python -m unittest discover -s tests -p test_phase2.py -v
+```
+
+## Phase 3: evaluate saved models and reuse answers
+
+Run evaluation on an allocated compute node, or locally for small fixtures. No command here submits jobs.
+Training must have recorded a pinned base-model revision (or a local model with content digests), clean validation
+references, and disjoint evaluation questions. These are reused by default; `--prompts` and `--validation` accept
+the same pinned-reference JSON files or local paths as training. Prepare remote inputs in the offline cache first.
+
+```bash
+# Base + final. Sampling batch 8 is illustrative; choose a size that fits the allocated GPU.
+python evaluate.py --train-run runs/student-d2 --batch-size 8
+
+# Selected intermediate checkpoints; keep their evaluation small by default (128 questions).
+python evaluate.py --train-run runs/student-d2 --snapshots epoch-1 final \
+  --intermediate-prompts 128 --batch-size 8
+# --snapshots all selects every completed snapshot plus the final adapter.
+
+# Change only detection settings: no generation or training; NLL is reused.
+python evaluate.py --train-run runs/student-d2 --batch-size 8 --skip-generation \
+  --budgets 1000 5000 10000 50000 --wrong-keys 42 43 --order-seeds 0 1 2 3 4
+
+# Use completed original-base / clean-distilled collections as negative controls.
+# Supply generation directories printed by earlier evaluate.py invocations, not training directories.
+python evaluate.py --train-run runs/student-d2 --batch-size 8 --skip-generation \
+  --clean-control "$BASE_GENERATION_DIR" "$CLEAN_GENERATION_DIR"
+
+# Optional: use one complete saved Phase 1 plan for generation/detection defaults.
+python evaluate.py --train-run runs/student-d2 --manifest "$PLAN_JSON" --batch-size 8
+```
+
+Generation settings must match when reusing collections, including batch size, temperature, top-p, token limit,
+generation seed, pinned prompts, and checkpoint bytes. New settings get a new generation directory; detector keys,
+thresholds, and budgets get a new analysis directory under the same collection. Models are never retrained here.
+`--n-prompts N` collects/evaluates a question prefix. Increasing N on the **same fixed question pool** extends the
+collection without deleting DONE or changing saved rows. Re-running the same command resumes complete question
+IDs and repairs a torn final JSONL line. Changing the question pool instead creates a separate collection.
+Stable full-pool batch boundaries can compute up to batch-size minus one extra answers at the prefix boundary;
+only requested answers are retained. Reported raw-token counts measure retained responses, not hardware FLOPs.
+
+Base answers are shared under `runs/base-evaluations/<generation-hash>/` by default (or `--base-dir`). They have
+no training seed. Student outputs live in `<train-run>/evaluations/<snapshot>/<generation-hash>/`; each analysis
+has one `analyses/<evaluation-hash>/summary.json`. `evaluation_index.json` explicitly references the collections
+and summaries, including the shared base. Do not move shared base directories independently of that index.
+
+Evidence budgets count **globally unique, within-answer adjacent response-token pairs**, in source question order
+and response-token order. Prompt-to-answer transitions never count. Default budgets are 1K/5K/10K/50K; filters
+default to at least 16 unique pairs and 200 answer tokens. Reports distinguish eligible pairs, raw tokens consumed
+by the detector, full retained tokens collected through the last answer, and partial last-answer consumption.
+Answers stay intact for utility. Unavailable budgets are marked `insufficient_evidence`; answers are never repeated
+to fill a budget. Extend collection or supply a larger disjoint question pool for more evidence.
+
+Thresholds are fixed before reporting (default z > 4), with approximate one-sided KGW p-values, correct/wrong keys,
+and empirical false-positive fractions over supplied compatible clean/base collections. Control collections must
+share the base model/tokenizer, prompt source, and sampling setup; repeated paths do not inflate control counts.
+Publish each clean control's training run separately to retain its complete raw control collection on HF.
+No automatic threshold fitting is implemented. Any future fitting requires a separate calibration split.
+Question-order permutations recompute global deduplication and report descriptive mean/SD/range separately from
+training-seed variation. Nested budgets, wrong keys, and orderings are correlated measurements, not new independent
+replicates. No ordinary pair bootstrap or confidence interval is claimed.
+
+Utility uses full answers for token length, EOS/truncation, and repetition diagnostics. Clean-reference NLL is
+token-weighted, answer-only (including EOS), with training's sequence-length limit; matching snapshot NLL is reused.
+**No substantive capability benchmark/scoring protocol has been chosen.** Summaries explicitly say `unconfigured`.
+These diagnostics do not establish retained task performance; Experiment 1's scientific utility gate remains unmet.
+Select and pin a capability task, dataset split/revision, and scoring protocol before scientific rollout.
+
+```bash
+# One CSV: individual results, training-seed mean/sample SD, missing/failed records.
+python aggregate.py runs/student-d2-seed0 runs/student-d2-seed1 --out summary.csv
+# Also report expected-but-missing runs from a fully pinned recipe.
+python aggregate.py experiments/specs/core.json --runs-root runs --out summary.csv
+
+# Inspect private HF publication without network access.
+python upload.py runs/student-d2 --repo "$RESULTS_REPO" --dry-run
+# Explicit publication, only when intended (normally on the login node with internet).
+python upload.py runs/student-d2 --repo "$RESULTS_REPO"
+
+# Focused offline smoke: creates/trains a tiny local model and evaluates all target types.
+python -m unittest discover -s tests -p test_phase3.py -v
+```
+
+Aggregation deduplicates reused physical models within the same evaluation protocol and separates question-order
+sensitivity from training seeds. One seed has no estimated seed SD. Duplicate seed artifacts are flagged instead
+of counted as independent runs. Rows retain actual/target epsilon, detector settings, pinned source metadata,
+and HF commit references when that evaluation appears in an upload receipt. Missing input recipes are not invented.
+
+Uploads freeze writers with existing advisory locks, validate completed adapter/answer/summary artifacts, and use
+an explicit allowlist: final adapter, evaluated snapshots, referenced complete generations and summaries, configs,
+evaluation index, training metrics, and a model card. Rolling optimizer/accountant checkpoints, lock files, temporary
+files, and incomplete collections are excluded or rejected. Shared base artifacts are copied under a portable
+published index. Uploads default private and refuse an existing public destination without explicit `--public`.
+`upload_receipt.json` records the commit and content fingerprint; unchanged uploads are skipped if the remote head
+still matches. Legacy teacher `--partial` uploads remain supported and are labeled partial. Legacy student generation
+folders remain readable by direct `detect.py`; Phase 3 requires a new collection with verified identities and JSON DONE.
+Use `evaluate.py` to index student collections for publication. `--upload --repo ...` on evaluate.py explicitly invokes
+the same uploader after evaluation; no evaluation command publishes by default.
+
+## Phase 4: one sequential Cook worker per person
+
+`experiments.py submit` sorts unique training configurations and assigns sorted position modulo teammate count.
+The example core matrix has 24 configurations: four shards get six each. Matrix sizes remain dynamic; assignments
+balance counts, not GPU hours. A worker requests **one node, one GPU, and one task**, and finishes its assigned runs
+sequentially. Four teammates therefore run up to four students concurrently. No array or multi-GPU worker is used.
+Other manually submitted jobs still count toward your cluster allowance; inspect `squeue -u "$USER"` first.
+
+```bash
+# Local preview: no jobs, network, or output directories; unresolved example pins are visibly allowed here only.
+python experiments.py submit experiments/specs/core.json --shard-index 1 --num-shards 4 --dry-run
+# Select seed/run before balanced assignment, or combine recipes and deduplicate shared training endpoints.
+python experiments.py submit experiments/specs/core.json --seed 0 --dry-run
+python experiments.py submit experiments/specs/core.json experiments/specs/mechanisms.json --dry-run
+```
+
+Before actual submission, supply **real full HF SHAs** for student/teacher/data/questions/validation, verify all
+datasets and control definitions, and choose pilot batch/microbatch sizes that fit the GPU. No revisions or
+scientific choices have been fabricated. Recipes with `REPLACE_*` still cannot execute. The substantive capability
+protocol remains unconfigured; workflow completion does not mean the scientific utility gate has been met.
+
+On Cook's login node, load the existing environment and cache exact inputs once, under persistent home storage:
+
+```bash
+module purge
+module load llm-r580-llamacpp/2026.10
+source ~/venvs/cs684/bin/activate
+# Use hf download --revision <full SHA> for both models and every dataset reference, as above.
+# Download each teacher dataset's config.json at the same revision as train.jsonl.
+# Exclude the teacher's onnx/* files. Never install a replacement torch into this environment.
+python experiments.py submit experiments/specs/core.json --seed 0 --dry-run --check-caches
+```
+
+Checks use local cache lookups and JSON/file validation, without loading model weights into a model on the login
+node. They check packages, complete pinned weight shards/tokenizer files, disjoint splits, watermark/source
+metadata, and local content digests. Actual submission also checks Slurm, persistent home paths, writability, and
+at least 1 GiB filesystem free space. Check your **home quota and expected checkpoint space** separately; filesystem
+free space does not measure your personal quota. Missing caches fail instead of downloading inside jobs.
+
+Automatic continuation is **gated by a real Cook smoke receipt**, tied to account, cluster, and current source files.
+Local tests mock Slurm and cannot establish Cook policy. Run the short opt-in test yourself only when ready:
+
+```bash
+# Preview first. This command does not submit anything.
+python -m cluster.smoke submit --directory runs/cook-smoke-requeue --continuation requeue --dry-run
+# Opt-in: submits a tiny one-GPU, five-minute allocation, then requeues the same worker once.
+python -m cluster.smoke submit --directory runs/cook-smoke-requeue --continuation requeue
+# To also test private compute-node publication, explicitly add:
+#   --hf-smoke-repo "$PRIVATE_SCRATCH_REPO"
+
+# If requeue is rejected, inspect its logs, ensure no active worker remains, and test the fallback separately:
+python -m cluster.smoke submit --directory runs/cook-smoke-dependent --continuation dependent
+```
+
+The first smoke allocation waits at one tiny DP optimizer step for the **real** Slurm warning (short-test warning
+120 seconds; production warning 600 seconds). It forwards TERM to the trainer, waits for its checkpoint and exit,
+then requests continuation. The successor checks job/restart identity, resumes the checkpoint, compares four-step
+training/accountant/RNG state with an uninterrupted reference, and evaluates tiny saved adapters. A dependent
+successor additionally checks that the predecessor has left the queue. HF connectivity/auth is probed in an online
+subprocess. A second local process also verifies that the persistent worker lock rejects duplicate writers. The HF
+probe performs an actual tiny private upload only when a scratch repo is explicitly supplied. Test outputs
+stay in home storage. A passed continuation/resume test writes `<smoke-directory>/cook-proof.json`; HF may still
+be reported unavailable or upload unverified. Requeue policy, nested sbatch permission, GPU behavior, and HF access
+are **unverified until this test succeeds on Cook**. Each test uses at most two short allocations, without real models.
+
+```bash
+# After the smoke passes, use its printed proof path. --continuation auto adopts its tested mode.
+python experiments.py submit experiments/specs/core.json --shard-index 1 --num-shards 4 \
+  --cook-proof runs/cook-smoke-requeue/cook-proof.json
+
+# A deliberate single-allocation pilot can run without a continuation proof:
+python experiments.py submit experiments/specs/core.json --seed 0 --continuation none
+
+python experiments.py status experiments/specs/core.json
+python experiments.py status experiments/specs/core.json --slurm
+squeue -u "$USER"
+```
+
+After Slurm reports an accepted job ID, the worker lives on Cook and the laptop may be closed. With continuation
+`none`, it stops at the warning and needs an explicit resume. The submission freezes full plans, input digests,
+source hashes, and round-robin assignments in `runs/workers/<assignment-hash>/worklist.json`. Recipe edits never
+change that list. Manifests/status/logs/continuation receipts stay beside it; training recovery remains in each
+stable `runs/<run-id>/` directory. Do not edit a frozen list, overwrite active run directories, or change submitted
+source files while jobs are active. A deliberate changed configuration can use a new `--wave NAME` after prior
+workers stop. Different recipes can share validated training artifacts; generation/detection identities remain separate.
+
+`pipeline.py` validates DONE/adapter/snapshot metadata, sealed answer collections, matching evaluation summaries,
+and content-matched private upload receipts. Valid completed stages are skipped. `status.json` records current
+operation, last error, and per-run `compute_complete`, `fully_complete`, `upload_pending`, or `failed` states;
+status commands also check terminal artifacts where locally available. An informational `checkpoint_info.json`
+tracks progress; only the real optimizer/accountant checkpoint is used to resume training.
+
+The worker preserves fp32, the Cook module/venv, `--exclude=cook033`, and allocator guidance. It refuses silent CPU
+fallback and never modifies GPU visibility. At the warning, it stops the child and waits for exit/lock release
+before `scontrol requeue` or **one** `sbatch --dependency=afterany:<current-job>` continuation. A persisted request
+prevents duplicate successors. An ambiguous lost sbatch response stops automatic retries: inspect `squeue`/`sacct`
+and reconcile the receipt before resubmitting. Dependent jobs cannot run until the predecessor terminates, per
+[Slurm dependency semantics](https://slurm.schedmd.com/sbatch.html). Unexpected OOM/configuration/stage failures
+are recorded and other independent runs continue; failed runs require explicit `--retry-failed` on submission.
+A checkpoint grace timeout or repeated allocation without durable progress stops continuation. `scancel`/TERM
+requests safe exit **without** scheduling another worker. Hard kills or node failures may need explicit resubmission.
+
+Submission refuses any existing active/pending Slurm jobs for the same person, including legacy/manual jobs,
+to avoid allocating a second node. Assignment/run locks also prevent simultaneous writers. The dependency fallback
+may have one **pending** successor while its predecessor
+exits; it never requests a concurrent second allocation. These checks do not cancel or alter unrelated jobs.
+
+HF uploads run in separate online processes after computation. Failures preserve all local artifacts and print
+pending upload commands; no GPU chain is kept alive solely to retry uploads. The resulting workflow state stays
+`upload_pending` until a valid private commit receipt exists. On the login node, retry the printed `upload.py`
+commands, or validate/retry completed uploads for the frozen list without running inference:
+
+```bash
+python pipeline.py --work-list "$WORKLIST_JSON" --uploads-only
+# For failed compute, explicitly resubmit the original frozen list (after checking Slurm):
+# sbatch <the printed original resource flags> cluster/pipeline.sbatch --work-list "$WORKLIST_JSON" --retry-failed
+
+python -m unittest discover -s tests -p test_phase4.py -v
+```
+
+Local Phase 4 tests exercise balanced assignments, frozen lists, resource flags, mocked submission/requeue/dependency,
+lost-response protection, real local signals and lock release, exact tiny DP checkpoint/resume, artifact reuse,
+pending uploads, and bounded failure handling. They neither contact Cook nor publish to HF. Full scientific rollout
+still requires real pinned inputs, the chosen capability scorer, a GPU/memory pilot, and successful Cook smoke results.
+
 ## Layout
 
 ```
@@ -16,7 +514,12 @@ config.py                shared: system prompt, chat messages, decoding, waterma
 kgw.py                   shared: KGW watermark (logits processor) and detector (z-score)
 prep_eli5.py             shared: builds the ELI5 question sets (held-out eval set + generation pool)
 detect.py                shared: scores a run folder, writes scores.jsonl + summary.json
-upload.py                shared: uploads a finished run folder to a Hugging Face dataset repo
+upload.py                shared: validated dataset/model artifact uploads, private by default
+evaluate.py              saved base/snapshot/final evaluation and reusable evidence analyses
+aggregate.py             one CSV with seed summaries and missing/failed records
+pipeline.py              sequential artifact-based worker over a frozen work list
+cluster/pipeline.sbatch  one node/GPU/task, module/venv setup, ten-minute warning
+cluster/smoke.py         explicit short Cook signal/resume/continuation/connectivity test
 teacher/generate.py      teacher: answers questions, optionally watermarked
 teacher/generate.sbatch  Cook job for teacher/generate.py (resumable, self-resubmitting)
 teacher/filter.py        teacher: filters answers into training sets shared by all δ
@@ -210,7 +713,7 @@ write and repo-creation permissions on `cs684-team09` (fine-grained tokens: "Org
 laptop: `python upload.py runs/student_d2_eps3_seed0 --repo cs684-team09/student-d2-eps3`. The card lists the teacher
 data, privacy setting, training settings and the scores.
 
-**Student:** `student/train.py --data cs684-team09/eli5-1.7b-kgw-delta2` reads `train.jsonl` and `config.json` straight
+**Student:** `student/train.py --data cs684-team09/eli5-1.7b-kgw-delta2 --data-revision <full-commit>` reads `train.jsonl` and `config.json` straight
 from the Hugging Face repo (or from a local run dir). Jobs run offline, so run
 `hf download <repo> --repo-type dataset` once on the login node and the job reads it from the cache. The run's
 `config.json` records the data's commit (`data_revision`). `student/generate.py` answers

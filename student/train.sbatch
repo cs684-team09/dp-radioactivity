@@ -12,9 +12,11 @@
 
 # Usage (from the repo root on Cook, after `mkdir -p logs`):
 #   sbatch --job-name=student_d2_eps3 student/train.sbatch \
-#     --run-dir runs/student_d2_eps3_seed0 --data cs684-team09/eli5-1.7b-kgw-delta2 --dp --epsilon 3
+#     --run-dir runs/student_d2_eps3_seed0 --data training-ref.json --mode dp --epsilon 3 \
+#     --validation validation-ref.json --eval-prompts questions-ref.json
 # --data is a Hugging Face dataset repo (download it once on the login node: `hf download <repo> --repo-type
-# dataset`, jobs run offline) or a local run dir; it needs train.jsonl from teacher/filter.py.
+# dataset --revision <full-commit>`, jobs run offline), a pinned reference JSON, or a local run dir.
+# It needs train.jsonl from teacher/filter.py and disjoint clean validation / evaluation references.
 # All arguments go to student/train.py. 5 min before the time limit the job sends train.py SIGTERM, waits until
 # it has saved a checkpoint and exited, and only then resubmits itself with the same arguments (the new job
 # would otherwise hit train.py's lock file); the new job resumes from the checkpoint.

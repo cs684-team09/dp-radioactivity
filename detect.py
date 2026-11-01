@@ -14,13 +14,152 @@ import itertools
 import json
 import math
 import statistics
+import random
 from collections import defaultdict
 from pathlib import Path
 
-from kgw import GreenList, score
+from watermarks import create_watermark, from_run_config, kgw_pooled_test
 
 
-def parse_args():
+def ordered_answers(rows):
+    """Canonical numeric IDs first, then string IDs, independent of restart append order."""
+    if rows and all("prompt_index" in row for row in rows):
+        if any(type(row["prompt_index"]) is not int or row["prompt_index"] < 0 for row in rows):
+            raise ValueError("invalid prompt_index")
+        if len({row["prompt_index"] for row in rows}) != len(rows):
+            raise ValueError("duplicate prompt_index")
+        return sorted(rows, key=lambda row: row["prompt_index"])
+    if any("prompt_index" in row for row in rows):
+        raise ValueError("mixed indexed and unindexed generations")
+    return sorted(rows, key=lambda r: (0, r["question_id"]) if type(r["question_id"]) is int
+                  else (1, r["question_id"]))
+
+
+def count_score(n, green_count, gamma):
+    if n == 0:
+        return {"z": None, "p": None}
+    z = (green_count - gamma * n) / math.sqrt(n * gamma * (1 - gamma))
+    return {"z": z, "p": 0.5 * math.erfc(z / math.sqrt(2))}
+
+
+def evidence_cache(rows, watermark, min_tokens, min_answer_tokens):
+    """Draw each previous-token green mask once, reused across question permutations."""
+    eligible, by_prev = {}, defaultdict(set)
+    for row in rows:
+        pairs = set(watermark.events(row["token_ids"]))
+        eligible[row["question_id"]] = len(row["token_ids"]) >= min_answer_tokens and len(pairs) >= min_tokens
+        if eligible[row["question_id"]]:
+            for prev, tok in pairs:
+                by_prev[prev].add(tok)
+    hits = {}
+    for prev, tokens in by_prev.items():
+        mask = watermark.green.mask(prev)
+        hits.update({(prev, token): bool(mask[token]) for token in tokens})
+    return eligible, hits
+
+
+def budget_curves(rows, watermark, budgets, *, min_tokens=16, min_answer_tokens=0,
+                  threshold=4.0, cache=None):
+    """Exact unique response-pair budgets; raw cost includes filtered answers/repeats.
+
+    raw_tokens_consumed stops where the detector stops. raw_tokens_collected includes
+    the entire last answer because generation and utility always preserve full answers.
+    """
+    budgets = sorted(set(budgets))
+    if not budgets or any(type(n) is not int or n <= 0 for n in budgets):
+        raise ValueError("evidence budgets must be positive integers")
+    eligible, hits = cache or evidence_cache(rows, watermark, min_tokens, min_answer_tokens)
+    seen, green_count, raw, collected, full, touched, skipped = set(), 0, 0, 0, 0, 0, 0
+    output, next_budget = [], 0
+
+    def record(budget, sufficient, partial):
+        score = count_score(len(seen), green_count, watermark.green.gamma)
+        return {"budget": budget, "status": "complete" if sufficient else "insufficient_evidence",
+                "eligible_events": len(seen), "n_green": green_count, **score,
+                "threshold": threshold, "detected": score["z"] > threshold if sufficient else None,
+                "raw_tokens_consumed": raw, "raw_tokens_collected": collected,
+                "answers_fully_consumed": full, "answers_touched": touched,
+                "partial_last_answer": partial, "answers_filtered": skipped}
+
+    for row in rows:
+        touched += 1
+        ids = row["token_ids"]
+        collected += len(ids)
+        if not eligible[row["question_id"]]:
+            raw += len(ids)
+            full += 1
+            skipped += 1
+            continue
+        raw += bool(ids)
+        for index, event in enumerate(watermark.events(ids), 1):
+            raw += 1
+            if event in seen:
+                continue
+            seen.add(event)
+            green_count += hits[event]
+            if len(seen) == budgets[next_budget]:
+                partial = index < len(ids) - 1
+                if not partial:
+                    full += 1
+                output.append(record(budgets[next_budget], True, partial))
+                next_budget += 1
+                if not partial:
+                    full -= 1
+                if next_budget == len(budgets):
+                    return output
+        full += 1
+    for budget in budgets[next_budget:]:
+        output.append(record(budget, False, False))
+    return output
+
+
+def detection_report(rows, spec, vocab_size, *, budgets=(1000, 5000, 10000, 50000), wrong_keys=(42,),
+                     order_seeds=(0, 1, 2, 3, 4), min_tokens=16, min_answer_tokens=0, threshold=4.0):
+    """Question-order sensitivity is descriptive; it is not independent seed replication."""
+    if spec["algorithm"] != "kgw":
+        raise ValueError("budget evidence units currently implement KGW; add algorithm-specific units for a new detector")
+    if len(set(wrong_keys)) != len(wrong_keys) or spec["parameters"]["key"] in wrong_keys:
+        raise ValueError("wrong keys must be unique and differ from the target key")
+    if len(set(order_seeds)) != len(order_seeds):
+        raise ValueError("question-order seeds must be unique")
+    rows = ordered_answers(rows)
+    reports = []
+    for label, key in [("correct", spec["parameters"]["key"])] + [("wrong", k) for k in wrong_keys]:
+        wm_spec = {**spec, "parameters": {**spec["parameters"], "key": key}}
+        watermark = create_watermark(wm_spec, vocab_size)
+        cache = evidence_cache(rows, watermark, min_tokens, min_answer_tokens)
+        kwargs = dict(min_tokens=min_tokens, min_answer_tokens=min_answer_tokens, threshold=threshold, cache=cache)
+        canonical = budget_curves(rows, watermark, budgets, **kwargs)
+        permutations = []
+        for seed in order_seeds:
+            shuffled = list(rows)
+            random.Random(seed).shuffle(shuffled)
+            permutations.append({"seed": seed, "curves": budget_curves(shuffled, watermark, budgets, **kwargs)})
+        sensitivity = []
+        for curve in canonical:
+            samples = [next(c for c in p["curves"] if c["budget"] == curve["budget"])
+                       for p in permutations]
+            samples = [c for c in samples if c["status"] == "complete"]
+            zs = [c["z"] for c in samples]
+            sensitivity.append({"budget": curve["budget"], "n_orderings": len(zs),
+                                "z_mean": statistics.mean(zs) if zs else None,
+                                "z_sd": statistics.stdev(zs) if len(zs) > 1 else None,
+                                "z_min": min(zs) if zs else None, "z_max": max(zs) if zs else None,
+                                "fraction_detected_over_orderings": statistics.mean(c["detected"] for c in samples)
+                                if samples else None})
+        reports.append({"key_role": label, "key": key, "curves": canonical,
+                        "orderings": permutations, "order_sensitivity": sensitivity})
+    return {"watermark": spec, "budgets": sorted(set(budgets)), "min_tokens": min_tokens,
+            "min_answer_tokens": min_answer_tokens, "threshold": threshold,
+            "evidence_unit": "globally unique within-answer adjacent response-token pair",
+            "p_value_method": "one-sided normal approximation to the KGW unique-pair statistic; verify empirical clean behavior",
+            "canonical_order": "source prompt_index; legacy fallback: integer question ID then string question ID",
+            "n_answers": len(rows), "raw_generated_tokens": sum(len(r["token_ids"]) for r in rows),
+            "uncertainty": "question-order sensitivity only; orderings and nested budgets are correlated, not independent experiments",
+            "keys": reports}
+
+
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("runs", nargs="+", help="run dirs containing generations.jsonl")
     p.add_argument("--null-run", help="unwatermarked run to compute ROC-AUC against")
@@ -30,7 +169,10 @@ def parse_args():
     p.add_argument("--min-tokens", type=int, default=16, help="answers with fewer scored tokens are skipped")
     p.add_argument("--min-answer-tokens", type=int, default=0,
                    help="answers with fewer tokens are skipped (default 0: none; 200 for student answers)")
-    return p.parse_args()
+    p.add_argument("--budgets", type=int, nargs="+", help="also write exact evidence curves (complete generations only)")
+    p.add_argument("--wrong-keys", type=int, nargs="*", default=[42])
+    p.add_argument("--order-seeds", type=int, nargs="*", default=[0, 1, 2, 3, 4])
+    return p.parse_args(argv)
 
 
 def is_scored(row, args):
@@ -43,21 +185,19 @@ def pooled_test(by_prev, green):
     Pairs are counted once across all answers (as in Sander et al. 2024), so text repeated between answers
     doesn't inflate the score. Grouped by prev so each green list is drawn once.
     """
-    n = sum(len(tokens) for tokens in by_prev.values())
-    n_green = sum(int(green.mask(prev)[list(tokens)].sum()) for prev, tokens in by_prev.items())
-    if n == 0:
-        return {"n_pairs": 0, "n_green": 0, "z": math.nan, "p": math.nan}
-    g = green.gamma
-    z = (n_green - g * n) / math.sqrt(n * g * (1 - g))
-    return {"n_pairs": n, "n_green": n_green, "z": z, "p": 0.5 * math.erfc(z / math.sqrt(2))}
+    return kgw_pooled_test(by_prev, green)
 
 
 def score_run(run, args):
     cfg = json.loads((run / "config.json").read_text())
     key = cfg["key"] if args.key is None else args.key
     gamma = cfg["gamma"] if args.gamma is None else args.gamma
-    green = GreenList(key, gamma, cfg["vocab_size"])
-    rows, seen, by_prev = [], set(), defaultdict(set)
+    spec = from_run_config(cfg)
+    if spec["algorithm"] != "kgw":
+        raise ValueError("detect.py's legacy report is KGW-specific; use the algorithm's detector methods")
+    spec = {**spec, "parameters": {**spec["parameters"], "key": key, "gamma": gamma}}
+    watermark = create_watermark(spec, cfg["vocab_size"])
+    rows, seen, pairs = [], set(), set()
     for line in (run / "generations.jsonl").read_text().splitlines():
         try:
             r = json.loads(line)
@@ -68,11 +208,10 @@ def score_run(run, args):
             continue
         seen.add(qid)
         ids = r["token_ids"]
-        rows.append({"question_id": qid, **score(ids, green), "num_answer_tokens": len(ids)})
+        rows.append({"question_id": qid, **watermark.score(ids), "num_answer_tokens": len(ids)})
         if is_scored(rows[-1], args):
-            for prev, tok in zip(ids[:-1], ids[1:]):
-                by_prev[prev].add(tok)
-    return cfg, rows, pooled_test(by_prev, green)
+            pairs.update(watermark.events(ids))
+    return cfg, rows, watermark.score_events(pairs)
 
 
 def auc(pos, neg):
@@ -87,8 +226,8 @@ def auc(pos, neg):
     return (rank_sum - len(pos) * (len(pos) + 1) / 2) / (len(pos) * len(neg))
 
 
-def main():
-    args = parse_args()
+def main(argv=None):
+    args = parse_args(argv)
     override = args.key is not None or args.gamma is not None
     null_z = None
     if args.null_run:
@@ -102,7 +241,8 @@ def main():
         zs = [r["z"] for r in rows if is_scored(r, args)]
         n_short = sum(r["num_answer_tokens"] < args.min_answer_tokens for r in rows)
         summary = {
-            "delta": cfg["delta"], "gamma": args.gamma or cfg["gamma"], "key": args.key or cfg["key"],
+            "delta": cfg["delta"], "gamma": cfg["gamma"] if args.gamma is None else args.gamma,
+            "key": cfg["key"] if args.key is None else args.key,
             "n_answers": len(rows), "n_scored": len(zs), "min_tokens": args.min_tokens,
             "mean_scored_tokens": statistics.mean(r["n_scored"] for r in rows) if rows else math.nan,
             "mean_z": statistics.mean(zs) if zs else math.nan,
@@ -117,6 +257,16 @@ def main():
             "pooled_z": pooled["z"],
             "pooled_p": pooled["p"],
         }
+        if args.budgets:
+            from hf_data import complete_generations
+            _, complete_rows = complete_generations(run)
+            spec = from_run_config(cfg)
+            spec = {**spec, "parameters": {**spec["parameters"], "key": args.key if args.key is not None else cfg["key"],
+                                           "gamma": args.gamma if args.gamma is not None else cfg["gamma"]}}
+            summary["evidence"] = detection_report(complete_rows, spec, cfg["vocab_size"], budgets=args.budgets,
+                                                   wrong_keys=args.wrong_keys, order_seeds=args.order_seeds,
+                                                   min_tokens=args.min_tokens, min_answer_tokens=args.min_answer_tokens,
+                                                   threshold=args.z_threshold)
         if not override:
             (run / "scores.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
             (run / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

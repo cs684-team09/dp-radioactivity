@@ -2,29 +2,56 @@
 
 Needs a token with write access: run `hf auth login` once on the machine you upload from (or set HF_TOKEN).
 Run it where there is internet (the Cook login node or the laptop), not inside a job.
-Re-running updates the repo.
+Re-running skips unchanged artifacts when the recorded commit is still the remote head.
 A teacher run (teacher/generate.py) goes to a dataset repo; load the answers with `datasets.load_dataset(repo)`.
 --partial uploads a run that is still generating (teacher/generate.sbatch does this at the end of every job).
 A student run (student/train.py, recognised by the teacher entry in its config.json) goes to a model repo:
-the LoRA adapter in adapter/, plus eval/ and eval_base/ (student/generate.py answers and detect.py scores) if present.
-It must be finished; checkpoints are never uploaded. Load it with
+the adapter, evaluated snapshots, and completed collections listed in evaluation_index.json.
+It must be finished; rolling recovery checkpoints are never uploaded. Use --dry-run to inspect the allowlist. Load with
 `PeftModel.from_pretrained(base_model, repo, subfolder="adapter")`.
 """
 import argparse
 import json
+import fcntl
+import hashlib
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from huggingface_hub import CommitOperationAdd, HfApi
+from experiments import canonical_hash
+from hf_data import complete_generations, verify_adapter
 
-FILES = ["generations.jsonl", "train.jsonl", "config.json", "filter_log.json", "scores.jsonl", "summary.json"]
-# Student run: student/generate.py writes eval/ (trained student) and eval_base/ (--base-only control).
-STUDENT_EVAL_DIRS = ["eval", "eval_base"]
-STUDENT_EVAL_FILES = ["generations.jsonl", "config.json", "scores.jsonl", "summary.json", "DONE"]
+FILES = ["generations.jsonl", "train.jsonl", "config.json", "filter_log.json", "scores.jsonl", "summary.json",
+         "mixture_manifest.json"]
 
 
 def card(run, cfg, status):
     """Dataset card. The `configs` header makes load_dataset read generations.jsonl (all answers) by default,
     and train.jsonl (filtered, see teacher/filter.py) as the "train" config if it exists."""
+    if cfg.get("kind") == "mixture":
+        mixture = cfg["mixture"]
+        return f"""---
+configs:
+- config_name: default
+  data_files: train.jsonl
+- config_name: train
+  data_files: train.jsonl
+---
+
+# {run.name}
+
+Matched clean/watermarked distillation data from dp-radioactivity.
+
+- Examples: {mixture['size']}
+- Requested watermarked fraction: {mixture['requested_fraction']}
+- Actual watermarked fraction: {mixture['actual_fraction']} ({mixture['watermarked_count']} answers)
+- Selection seed: {mixture['seed']}
+- Status: {status}
+
+`mixture_manifest.json` records pinned source references, content digests, exclusions, and rounding.
+Each training row records its source label, source row index, and source row digest.
+`config.json` describes the detector's target watermark; it is not a claim that every row is watermarked.
+"""
     watermark = (f"KGW watermark, delta={cfg['delta']}, gamma={cfg['gamma']} (key in config.json)"
                  if cfg["delta"] else "none (delta=0, unwatermarked baseline)")
     train = "- config_name: train\n  data_files: train.jsonl\n" if (run / "train.jsonl").exists() else ""
@@ -57,18 +84,12 @@ EOS stripped). `train.jsonl` has the answers that passed teacher/filter.py, in t
 def student_card(run, cfg, done, repo):
     """Model card for a student run: how it was trained, and the detection results if the run has been scored."""
     t = cfg["teacher"]
-    privacy = (f"DP-SGD, epsilon {done['epsilon']:.2f} reached (target {cfg['epsilon']}, delta {cfg['dp_delta']}, "
+    privacy = (f"Private AdamW, accounted epsilon {done['epsilon']:.2f} (target {cfg['epsilon']}, delta {cfg['dp_delta']}, "
                f"noise multiplier {cfg['noise_multiplier']:.3f}, clip norm {cfg['max_grad_norm']})"
-               if cfg["dp"] else "none (ordinary fine-tuning)")
-    results = ""
-    for sub in STUDENT_EVAL_DIRS:
-        s = run / sub / "summary.json"
-        if s.exists():
-            r = json.loads(s.read_text())
-            auc = "" if r.get("auc_vs_null") is None else f", AUC vs the null run {r['auc_vs_null']:.3f}"
-            results += (f"- `{sub}/`: {r['n_scored']} answers scored, mean z {r['mean_z']:.2f}, "
-                        f"detected (z > {r['z_threshold']:g}) {r['detection_rate']:.1%}{auc}\n")
-    results = results or "- not scored yet (no eval/summary.json)\n"
+               if cfg["dp"] else f"none (non-private {cfg.get('mode', 'standard')} training)")
+    results = ("See `evaluation_index.json` and the referenced per-evaluation summaries.\n"
+               "Capability evaluator: unconfigured. Reference NLL and answer diagnostics do not establish retained capability.\n"
+               "Question-order sensitivity and training-seed variability are reported separately; budgets are correlated.")
     return f"""---
 base_model: {cfg['model']}
 library_name: peft
@@ -85,54 +106,165 @@ Student from the dp-radioactivity project (CS684): a LoRA adapter for `{cfg['mod
   LoRA r={cfg['lora_r']} alpha={cfg['lora_alpha']}, seed {cfg['seed']}
 - Code commit: `{cfg.get('git_commit', 'unknown')}`
 
-Watermark detection on the held-out ELI5 questions (`eval/` = this student, `eval_base/` = the untrained student):
+Watermark detection on held-out questions (base, selected snapshots, and final adapters):
 
 {results}
 Load: `PeftModel.from_pretrained(AutoModelForCausalLM.from_pretrained("{cfg['model']}"), "{repo}", subfolder="adapter")`.
-`config.json` has every training setting; `eval/generations.jsonl` has the student's answers in the teacher's row format.
+`config.json` records training settings and pinned input provenance. Published generation collections contain full answers.
 """
 
 
-def main():
+def upload_plan(run, repo, partial=False):
+    """Explicit, validated allowlist. Values are frozen bytes, never live writer files."""
+    run = Path(run).resolve()
+    cfg = json.loads((run / "config.json").read_text())
+    done = (run / "DONE").is_file()
+    if not done and ("teacher" in cfg or not partial):
+        raise ValueError("run is incomplete; --partial is supported only for teacher datasets")
+    files = {}
+    def add(file, destination=None):
+        file = Path(file)
+        files[destination or str(file.relative_to(run))] = file.read_bytes()
+    if "teacher" not in cfg:
+        for name in FILES:
+            if (run / name).is_file():
+                add(run / name)
+        # Preserve the existing partial-teacher workflow, but never upload a torn line.
+        for name in ("generations.jsonl", "train.jsonl", "scores.jsonl"):
+            if name in files and not files[name].endswith(b"\n"):
+                if not partial:
+                    raise ValueError(f"incomplete JSONL: {name}")
+                files[name] = files[name].rsplit(b"\n", 1)[0] + b"\n" if b"\n" in files[name] else b""
+            for line in files.get(name, b"").splitlines():
+                json.loads(line)
+        files["README.md"] = card(run, cfg, "finished" if done else "partial, not complete").encode()
+        return "dataset", files
+    add(run / "config.json")
+    add(run / "DONE")
+    def adapter(folder):
+        metadata, hashes = verify_adapter(folder)
+        if metadata is None:
+            raise ValueError(f"adapter has no completion metadata: {folder}")
+        if any(metadata.get(k) != cfg.get(k) for k in ("training_hash", "execution_hash")):
+            raise ValueError("adapter belongs to a different training run")
+        for name in sorted(set(hashes) | {"metadata.json"} | ({"README.md"} if (folder / "README.md").exists() else set())):
+            add(folder / name)
+        return hashes
+    final_hashes = adapter(run / "adapter")
+    index = {"schema_version": 1, "evaluations": []}
+    source_index = run / "evaluation_index.json"
+    if source_index.exists():
+        from aggregate import local_path
+        for entry in json.loads(source_index.read_text())["evaluations"]:
+            gen_dir = local_path(run, entry["generation_dir"])
+            gen, rows = complete_generations(gen_dir)
+            summary_file = local_path(run, entry["summary_path"])
+            summary = json.loads(summary_file.read_text())
+            if (summary.get("status") != "complete" or summary["evaluation_hash"] != entry["evaluation_hash"]
+                    or canonical_hash(summary["evaluation_input"]) != entry["evaluation_hash"]
+                    or summary["generation_hash"] != gen["generation_hash"]):
+                raise ValueError("evaluation summary is inconsistent")
+            # An analysis may use an earlier prefix of an extended collection.
+            from detect import ordered_answers
+            selected = ordered_answers(rows)[:summary["evidence"]["n_answers"]]
+            if canonical_hash(selected) != summary["evaluation_input"]["selected_answers_sha256"]:
+                raise ValueError("evaluation answers have changed")
+            label = summary["checkpoint"]["label"]
+            if (summary["checkpoint"]["checkpoint_hash"] != gen["target"]["checkpoint_hash"]
+                    or gen["model"] != cfg["model"] or gen["model_revision"] != cfg["model_revision"]):
+                raise ValueError("evaluation model identity differs from training")
+            hashes = final_hashes
+            if label not in {"base", "final"}:
+                if Path(label).name != label or label.startswith("."):
+                    raise ValueError("invalid snapshot label")
+                hashes = adapter(run / "snapshots" / label)
+            if label != "base" and (gen.get("training_hash") != cfg["training_hash"]
+                                     or summary.get("training_hash") != cfg["training_hash"]
+                                     or gen["target"]["adapter_files"] != hashes):
+                raise ValueError("evaluation adapter differs from the published checkpoint")
+            destination = f"evaluations/{label}/{gen['generation_hash']}"
+            for name in ("config.json", "generations.jsonl", "DONE"):
+                add(gen_dir / name, f"{destination}/{name}")
+            summary_destination = f"{destination}/analyses/{entry['evaluation_hash']}/summary.json"
+            add(summary_file, summary_destination)
+            index["evaluations"].append({**entry, "generation_dir": destination, "summary_path": summary_destination})
+        files["evaluation_index.json"] = (json.dumps(index, indent=2) + "\n").encode()
+    if (run / "training_metrics.jsonl").exists():
+        data = (run / "training_metrics.jsonl").read_bytes()
+        if not data.endswith(b"\n"):
+            raise ValueError("incomplete training metrics")
+        for line in data.splitlines():
+            json.loads(line)
+        files["training_metrics.jsonl"] = data
+    files["README.md"] = student_card(run, cfg, json.loads((run / "DONE").read_text()), repo).encode()
+    return "model", files
+
+
+@contextmanager
+def stopped_writers(run):
+    """Same advisory locks as training/evaluation/generation; fail instead of waiting."""
+    run = Path(run).resolve()
+    with ExitStack() as stack:
+        def acquire(path):
+            handle = stack.enter_context(path.open("a"))
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError(f"artifact writer is active: {path}")
+        # Freeze the index before discovering external shared base directories.
+        acquire(run / ".evaluation.lock")
+        acquire(run / ".lock")
+        paths = set()
+        index = run / "evaluation_index.json"
+        if index.exists():
+            from aggregate import local_path
+            for entry in json.loads(index.read_text())["evaluations"]:
+                directory = local_path(run, entry["generation_dir"])
+                paths.update({directory / ".lock", directory / ".analysis.lock"})
+        for path in sorted(paths):
+            acquire(path)
+        yield
+
+
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("run_dir")
     p.add_argument("--repo", required=True, help="e.g. cs684-team09/eli5-1.7b-kgw-delta2 (teacher run), "
                                                  "cs684-team09/student-d2-eps3 (student run)")
     p.add_argument("--public", action="store_true", help="make a new repo public (default: private)")
     p.add_argument("--partial", action="store_true", help="allow a run that isn't finished (no DONE marker)")
-    args = p.parse_args()
+    p.add_argument("--dry-run", action="store_true", help="validate and list artifacts without network access")
+    args = p.parse_args(argv)
 
     run = Path(args.run_dir)
-    done = (run / "DONE").exists()
-    if not done and not args.partial:
-        raise SystemExit(f"{run} has no DONE marker, the run isn't finished (use --partial to upload anyway)")
-    cfg = json.loads((run / "config.json").read_text())
-    if "teacher" in cfg:  # a student run: train.py's config.json
-        if not done:
-            raise SystemExit(f"{run} has no DONE marker: a student run can only be uploaded once training is finished")
-        repo_type = "model"
-        done_info = json.loads((run / "DONE").read_text())
-        paths = (["config.json", "DONE"] + [f"adapter/{f.name}" for f in sorted((run / "adapter").iterdir())]
-                 + [f"{d}/{f}" for d in STUDENT_EVAL_DIRS for f in STUDENT_EVAL_FILES if (run / d / f).exists()])
-        status = f"finished, {done_info['steps']} steps"
-        readme = student_card(run, cfg, done_info, args.repo)
-    else:
-        repo_type = "dataset"
-        with open(run / "generations.jsonl") as f:
-            n = sum(1 for line in f if line.endswith("\n"))
-        status = (f"finished, {n} answers" if done else
-                  f"in progress, {n} of {cfg['n_prompts']} answers (updated after every ~1.5 h job; "
-                  "answers are appended in question order, earlier ones never change)")
-        paths = [f for f in FILES if (run / f).exists()]
-        readme = card(run, cfg, status)
-
-    api = HfApi()
-    print(f"logged in as {api.whoami()['name']}")
-    url = api.create_repo(args.repo, repo_type=repo_type, private=not args.public, exist_ok=True)
-    ops = [CommitOperationAdd(path_in_repo=f, path_or_fileobj=str(run / f)) for f in paths]
-    ops.append(CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=readme.encode()))
-    api.create_commit(args.repo, operations=ops, repo_type=repo_type, commit_message=f"Upload {run.name}")
-    print(f"uploaded {[op.path_in_repo for op in ops]} to {url} ({status})")
+    with stopped_writers(run):
+        repo_type, files = upload_plan(run, args.repo, args.partial)
+        fingerprint = canonical_hash({k: hashlib.sha256(v).hexdigest() for k, v in sorted(files.items())})
+        print(f"{repo_type} {args.repo}: {sorted(files)}")
+        if args.dry_run:
+            return files
+        api = HfApi()
+        api.create_repo(args.repo, repo_type=repo_type, private=not args.public, exist_ok=True)
+        info = api.repo_info(args.repo, repo_type=repo_type)
+        if not args.public and not info.private:
+            raise ValueError("existing destination is public; select a private repo or explicitly use --public")
+        receipt_path = run / "upload_receipt.json"
+        if receipt_path.exists():
+            previous = json.loads(receipt_path.read_text())
+            if (previous.get("repo") == args.repo and previous.get("repo_type") == repo_type
+                    and previous.get("artifact_hash") == fingerprint and previous.get("commit_oid") == info.sha):
+                print("unchanged artifacts already uploaded")
+                return previous
+        commit = api.create_commit(args.repo, repo_type=repo_type,
+                                   operations=[CommitOperationAdd(path_in_repo=k, path_or_fileobj=v) for k, v in sorted(files.items())],
+                                   parent_commit=info.sha, commit_message=f"Upload completed artifacts: {run.name}")
+        receipt = {"repo": args.repo, "repo_type": repo_type, "artifact_hash": fingerprint,
+                   "commit_oid": commit.oid, "commit_url": commit.commit_url, "private": info.private,
+                   "evaluation_hashes": [e["evaluation_hash"] for e in json.loads(files.get("evaluation_index.json", b'{"evaluations": []}'))["evaluations"]]}
+        temp = receipt_path.with_suffix(".json.tmp")
+        temp.write_text(json.dumps(receipt, indent=2) + "\n")
+        temp.replace(receipt_path)
+        return receipt
 
 
 if __name__ == "__main__":

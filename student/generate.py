@@ -1,16 +1,13 @@
-"""Student: answer held-out prompts with a trained student (base model + LoRA adapter), no watermark.
+"""Generate normal complete answers from a base, final, or selected snapshot model.
 
-Run from the repo root as `python -m student.generate ...`.
---prompts is a jsonl file with one {"question_id", "question"} per line, by default the held-out ELI5 questions
-made by prep_eli5.py. Prompts, sampling and the answer length limit come from config.py, as for the teacher; no
-watermark is applied. Writes <out-dir>/generations.jsonl in the teacher's format, appending one batch at a time
-and skipping finished prompts on restart, and <out-dir>/config.json with the teacher's watermark settings, so it
-can be scored with `python detect.py <out-dir> --null-run <out-dir of the student trained on delta=0 data>`.
---base-only skips the adapter: the student before fine-tuning, a control.
+Pinned inputs and checkpoint identity are checked before reuse. A larger
+--n-prompts extends the same collection without changing previously saved rows.
 """
 import argparse
 import fcntl
 import json
+import math
+import re
 import time
 from pathlib import Path
 
@@ -20,126 +17,217 @@ from transformers import (AutoModelForCausalLM, AutoTokenizer, GenerationConfig,
                           TemperatureLogitsWarper, TopPLogitsWarper)
 
 import config
+from experiments import canonical_hash
+from hf_data import (ANSWER_FIELDS, complete_generations, exact_revision, file_metadata, load_jsonl, read_jsonl, reference,
+                     verify_adapter)
+from student.train import atomic_json
 from teacher.generate import git_commit, load_done_ids
-
-# Settings that change the outputs: a resumed run must match the existing config.json on these.
-FIXED = ["model", "train_run", "base_only", "prompts", "temperature", "top_p", "max_new_tokens",
-         "batch_size", "seed", "delta", "gamma", "key", "vocab_size"]
+from watermarks import from_run_config
 
 
-def parse_args():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--train-run", required=True, help="student run dir from student/train.py")
-    p.add_argument("--prompts", default="data/eli5/eval_heldout.jsonl",
-                   help='held-out questions, jsonl with {"question_id", "question"}')
-    p.add_argument("--out-dir", help="default: <train-run>/eval, or <train-run>/eval_base with --base-only")
-    p.add_argument("--n-prompts", type=int, help="use only the first n prompts (default: all)")
-    p.add_argument("--base-only", action="store_true", help="don't load the adapter")
+    p.add_argument("--train-run", required=True)
+    p.add_argument("--snapshot", default="final", help="final or a snapshot directory name such as epoch-1")
+    p.add_argument("--base-only", action="store_true")
+    p.add_argument("--prompts", help="local JSONL, reference JSON, or pinned HF repo; default: training's evaluation reference")
+    p.add_argument("--prompts-revision", type=exact_revision)
+    p.add_argument("--prompts-filename", default="eval_heldout.jsonl")
+    p.add_argument("--out-dir")
+    p.add_argument("--n-prompts", type=int, help="collect first N questions; excluded from generation identity")
     p.add_argument("--temperature", type=float, default=config.TEMPERATURE)
     p.add_argument("--top-p", type=float, default=config.TOP_P)
     p.add_argument("--max-new-tokens", type=int, default=config.MAX_NEW_TOKENS)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--seed", type=int, default=0)
-    return p.parse_args()
+    args = p.parse_args(argv)
+    if (not math.isfinite(args.temperature) or args.temperature <= 0 or not 0 < args.top_p <= 1
+            or args.max_new_tokens <= 0 or args.batch_size <= 0 or args.seed < 0
+            or args.n_prompts is not None and args.n_prompts <= 0):
+        p.error("invalid sampling settings or question count")
+    if args.base_only and args.snapshot != "final":
+        p.error("--base-only cannot select a trained snapshot")
+    return args
 
 
 def load_prompts(path, n):
-    prompts, seen = [], set()
-    for line in Path(path).read_text().splitlines():
-        if not line.strip():
-            continue
-        r = json.loads(line)
-        if r["question_id"] not in seen:
-            seen.add(r["question_id"])
-            prompts.append((r["question_id"], r["question"]))
-    return prompts[:n]
+    ref = path if isinstance(path, dict) else reference(path)
+    rows, _ = load_jsonl(ref)
+    return [(r["question_id"], r["question"]) for r in rows[:n]]
 
 
-def main():
-    args = parse_args()
-    train_run = Path(args.train_run)
-    train_cfg = json.loads((train_run / "config.json").read_text())
-    if not args.base_only and not (train_run / "DONE").exists():
-        raise SystemExit(f"{train_run} has no DONE marker: training isn't finished")
-    out = Path(args.out_dir or train_run / ("eval_base" if args.base_only else "eval"))
-    out.mkdir(parents=True, exist_ok=True)
-    lock = (out / ".lock").open("w")  # held until exit, so two jobs never append to the same run
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise SystemExit(f"another generate.py is already writing to {out}")
-    if (out / "DONE").exists():
-        print(f"{out}/DONE exists, nothing to do")
-        return
-    print(f"git commit: {git_commit()}", flush=True)
+def target_info(train_run, snapshot="final", base_only=False):
+    train_run = Path(train_run).resolve()
+    cfg = json.loads((train_run / "config.json").read_text())
+    model = {"repo_id": cfg["model"], "revision": cfg.get("model_revision")}
+    if Path(cfg["model"]).is_dir():
+        hashes = {str(p.relative_to(cfg["model"])): file_metadata({"path": str(p)}, p)["sha256"]
+                  for p in sorted(Path(cfg["model"]).rglob("*")) if p.is_file()}
+        expected = cfg.get("scientific_config", {}).get("local_model_files")
+        if expected is not None and hashes != expected:
+            raise ValueError("local base model changed since training")
+        model["local_files"] = hashes
+    elif not model["revision"]:
+        raise ValueError("base model revision is unknown; pin it before creating reusable evaluations")
+    if base_only:
+        return cfg, None, {"label": "base", "checkpoint_hash": canonical_hash({"base": model}),
+                           "model": model, "step": 0, "epsilon": None, "model_role": "base"}
+    if snapshot == "final":
+        if not (train_run / "DONE").is_file():
+            raise ValueError("final model training is not complete")
+        adapter = train_run / "adapter"
+    else:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", snapshot):
+            raise ValueError("snapshot must be a directory name, not a path")
+        adapter = train_run / "snapshots" / snapshot
+    metadata, hashes = verify_adapter(adapter)
+    if snapshot != "final" and metadata is None:
+        raise ValueError("intermediate snapshot has no completion metadata")
+    metadata = metadata or {}
+    for key in ("training_hash", "execution_hash"):
+        if metadata.get(key) is not None and cfg.get(key) != metadata[key]:
+            raise ValueError(f"snapshot {key} differs from training")
+    fraction = (cfg.get("teacher", {}).get("mixture") or {}).get("actual_fraction")
+    role = "clean" if cfg["teacher"].get("delta") == 0 or fraction == 0 else "watermarked_or_mixed"
+    identity = {"model": model, "adapter_files": hashes}
+    return cfg, adapter, {**metadata, "label": snapshot, "model": model, "model_role": role,
+                          "checkpoint_hash": canonical_hash(identity),
+                          "step": metadata.get("step", cfg.get("total_steps")),
+                          "epsilon": metadata.get("epsilon"), "adapter_files": hashes}
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"device: {torch.cuda.get_device_name() if device == 'cuda' else 'cpu'}", flush=True)
-    tok = AutoTokenizer.from_pretrained(train_cfg["model"], padding_side="left")
+
+def prepare_generation(args):
+    cfg, adapter, target = target_info(args.train_run, args.snapshot, args.base_only)
+    source = args.prompts or cfg.get("sources", {}).get("evaluation", {}).get("reference") or "data/eli5/eval_heldout.jsonl"
+    ref = reference(source, args.prompts_filename, args.prompts_revision)
+    rows, metadata = load_jsonl(ref)
+    if args.n_prompts is not None and args.n_prompts > len(rows):
+        raise ValueError(f"requested {args.n_prompts} questions but input has {len(rows)}")
+    wanted = args.n_prompts or len(rows)
+    protocol = {"checkpoint_hash": target["checkpoint_hash"], "model": target["model"],
+                "prompts_source": metadata, "system_prompt": config.SYSTEM_PROMPT,
+                "sampling": {k: getattr(args, k) for k in ("temperature", "top_p", "max_new_tokens", "batch_size", "seed")},
+                "sampling_version": "seeded-full-question-pool-batches-v1"}
+    generation_hash = canonical_hash(protocol)
+    teacher = cfg["teacher"]
+    out_cfg = {"kind": "student_generation", "generation_hash": generation_hash, "generation_input": protocol,
+               "model": cfg["model"], "model_revision": cfg.get("model_revision"),
+               "train_run": str(Path(args.train_run).resolve()), "base_only": args.base_only, "target": target,
+               "prompts_source": metadata, "n_prompts": wanted, "pool_size": len(rows),
+               "vocab_size": teacher["vocab_size"], "watermark": from_run_config(teacher),
+               "delta": teacher["delta"], "gamma": teacher["gamma"], "key": teacher["key"],
+               "training_hash": None if args.base_only else cfg.get("training_hash"),
+               "mode": "base" if args.base_only else cfg.get("mode", "standard"),
+               "training_seed": None if args.base_only else cfg.get("seed"),
+               "target_epsilon": None if args.base_only else cfg.get("epsilon"),
+               "training_data": None if args.base_only else cfg.get("sources", {}).get("training")}
+    return cfg, adapter, target, rows, wanted, out_cfg
+
+
+def load_target_model(train_cfg, adapter):
+    tok = AutoTokenizer.from_pretrained(train_cfg["model"], revision=train_cfg.get("model_revision"), padding_side="left")
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    model = AutoModelForCausalLM.from_pretrained(train_cfg["model"], dtype=torch.float32).to(device)
-    if not args.base_only:
-        model = PeftModel.from_pretrained(model, train_run / "adapter").merge_and_unload()
-    model.eval()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = AutoModelForCausalLM.from_pretrained(train_cfg["model"], revision=train_cfg.get("model_revision"),
+                                               dtype=torch.float32, attn_implementation="eager").to(device)
+    if adapter is not None:
+        model = PeftModel.from_pretrained(model, adapter).merge_and_unload()
+    return model.eval(), tok, device
 
-    # detect.py reads delta, gamma, key and vocab_size: the teacher's watermark, which is what we look for.
-    teacher = train_cfg["teacher"]
-    cfg = {"model": train_cfg["model"], "train_run": str(train_run), "base_only": args.base_only,
-           "prompts": args.prompts, "n_prompts": args.n_prompts, "temperature": args.temperature,
-           "top_p": args.top_p, "max_new_tokens": args.max_new_tokens, "batch_size": args.batch_size,
-           "seed": args.seed, "delta": teacher["delta"], "gamma": teacher["gamma"], "key": teacher["key"],
-           "vocab_size": teacher["vocab_size"], "train_config": train_cfg}
-    cfg_path = out / "config.json"
-    if cfg_path.exists():
-        old = json.loads(cfg_path.read_text())
-        diff = {k: (old.get(k), cfg[k]) for k in FIXED if old.get(k) != cfg[k]}
-        if diff:
-            raise SystemExit(f"{cfg_path} doesn't match these args (old, new): {diff}")
-    cfg["git_commit"] = git_commit()
-    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
 
-    # Same sampling as teacher/generate.py, minus the watermark.
-    processors = LogitsProcessorList([TemperatureLogitsWarper(args.temperature), TopPLogitsWarper(args.top_p)])
-    model.generation_config = GenerationConfig(
-        do_sample=True, temperature=1.0, top_p=1.0, top_k=0, max_new_tokens=args.max_new_tokens,
-        pad_token_id=tok.pad_token_id, eos_token_id=tok.eos_token_id)
-    stop_ids = {tok.eos_token_id, tok.pad_token_id}
-
-    gen_path = out / "generations.jsonl"
-    done = load_done_ids(gen_path, key="question_id")
-    prompts = load_prompts(args.prompts, args.n_prompts)
-    batches = [prompts[i:i + args.batch_size] for i in range(0, len(prompts), args.batch_size)]
-    print(f"{len(done)}/{len(prompts)} prompts already done", flush=True)
-
-    with gen_path.open("a") as f:
-        for b, batch in enumerate(batches):
-            if all(i in done for i, _ in batch):
-                continue
-            t0 = time.time()
-            torch.manual_seed(args.seed * 1_000_003 + b)  # same batch -> same samples after a restart
-            texts = [config.render(tok, q) for _, q in batch]
-            enc = tok(texts, return_tensors="pt", padding=True, add_special_tokens=False).to(device)
-            with torch.no_grad():
-                seqs = model.generate(**enc, logits_processor=processors)
-            lines = []
-            for (i, question), ids in zip(batch, seqs[:, enc.input_ids.shape[1]:].tolist()):
-                if i in done:
+def generate(args, prepared=None):
+    cfg, adapter, target, pool, wanted, out_cfg = prepared or prepare_generation(args)
+    default = "eval_base" if args.base_only else "eval" if args.snapshot == "final" else f"eval_{args.snapshot}"
+    out = Path(args.out_dir or Path(args.train_run) / default)
+    out.mkdir(parents=True, exist_ok=True)
+    with (out / ".lock").open("a") as lock, (out / ".analysis.lock").open("a") as analysis_lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(analysis_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f"another generator is writing to {out}")
+        path = out / "generations.jsonl"
+        config_path = out / "config.json"
+        if config_path.exists():
+            old = json.loads(config_path.read_text())
+            if old.get("generation_hash") != out_cfg["generation_hash"] or old.get("generation_input") != out_cfg["generation_input"]:
+                raise ValueError("generation identity differs; use a separate output directory (legacy outputs stay readable)")
+            wanted = max(wanted, old["n_prompts"])
+            out_cfg = {**old, "n_prompts": wanted}
+        elif path.exists() and path.stat().st_size:
+            raise ValueError("generations exist without their configuration")
+        done = load_done_ids(path, key="question_id")
+        if (out / "DONE").exists():
+            complete_generations(out)
+        rows = read_jsonl(path, ANSWER_FIELDS) if path.exists() and path.stat().st_size else []
+        by_id = {r["question_id"]: r for r in pool}
+        positions = {r["question_id"]: i for i, r in enumerate(pool)}
+        if any(r["question_id"] not in by_id or r["question"] != by_id[r["question_id"]]["question"]
+               or r.get("generation_hash") != out_cfg["generation_hash"]
+               or r.get("checkpoint_hash") != target["checkpoint_hash"]
+               or r.get("prompt_index") != positions[r["question_id"]] for r in rows):
+            raise ValueError("stored answers do not match the generation identity/questions")
+        expected_ids = {r["question_id"] for r in pool[:wanted]}
+        if not done <= expected_ids:
+            raise ValueError("stored answers extend beyond the recorded collection size")
+        if done == expected_ids:
+            seal_generations(out, out_cfg, len(done))
+            return out
+        # A previous DONE certifies a smaller collection and must not survive an extension.
+        (out / "DONE").unlink(missing_ok=True)
+        out_cfg["git_commit"] = git_commit()
+        atomic_json(config_path, out_cfg)
+        model, tok, device = load_target_model(cfg, adapter)
+        processors = LogitsProcessorList([TemperatureLogitsWarper(args.temperature), TopPLogitsWarper(args.top_p)])
+        model.generation_config = GenerationConfig(
+            do_sample=True, temperature=1., top_p=1., top_k=0, max_new_tokens=args.max_new_tokens,
+            pad_token_id=tok.pad_token_id, eos_token_id=tok.eos_token_id)
+        stops = {tok.eos_token_id, tok.pad_token_id}
+        with path.open("a") as f:
+            # Partition the entire fixed pool, even when collecting only a prefix.
+            # Extending N never changes the size/seed of an earlier partial batch.
+            for b, start in enumerate(range(0, wanted, args.batch_size)):
+                batch = pool[start:start + args.batch_size]
+                keep = [r for r in batch if r["question_id"] in expected_ids and r["question_id"] not in done]
+                if not keep:
                     continue
-                end = next((k for k, t in enumerate(ids) if t in stop_ids), None)
-                ids = ids if end is None else ids[:end]
-                lines.append(json.dumps({"question_id": i, "question": question,
-                                         "answer": tok.decode(ids, skip_special_tokens=True),
-                                         "num_answer_tokens": len(ids), "finished_with_eos": end is not None,
-                                         "token_ids": ids}))
-                done.add(i)
-            f.write("".join(line + "\n" for line in lines))
-            f.flush()
-            print(f"batch {b + 1}/{len(batches)}: {len(done)}/{len(prompts)} done, "
-                  f"{time.time() - t0:.0f} s", flush=True)
+                began = time.monotonic()
+                torch.manual_seed(args.seed * 1_000_003 + b)
+                texts = [config.render(tok, r["question"]) for r in batch]
+                enc = tok(texts, return_tensors="pt", padding=True, add_special_tokens=False,
+                          return_token_type_ids=False).to(device)
+                with torch.no_grad():
+                    seqs = model.generate(**enc, logits_processor=processors)
+                for offset, (r, ids) in enumerate(zip(batch, seqs[:, enc.input_ids.shape[1]:].tolist())):
+                    if r["question_id"] not in expected_ids or r["question_id"] in done:
+                        continue
+                    end = next((i for i, token in enumerate(ids) if token in stops), None)
+                    finished_with_eos = end is not None and ids[end] == tok.eos_token_id
+                    stop_reason = "eos" if finished_with_eos else "pad" if end is not None else "max_new_tokens"
+                    ids = ids if end is None else ids[:end]
+                    output = {**r, "answer": tok.decode(ids, skip_special_tokens=True), "token_ids": ids,
+                              "num_answer_tokens": len(ids), "finished_with_eos": finished_with_eos,
+                              "stop_reason": stop_reason, "truncated_at_limit": stop_reason == "max_new_tokens",
+                              "prompt_index": start + offset,
+                              "generation_hash": out_cfg["generation_hash"], "checkpoint_hash": target["checkpoint_hash"]}
+                    f.write(json.dumps(output) + "\n")
+                    done.add(r["question_id"])
+                f.flush()
+                print(f"{out.name}: {len(done)}/{wanted} questions, {time.monotonic() - began:.1f}s", flush=True)
+        seal_generations(out, out_cfg, len(done))
+    return out
 
-    (out / "DONE").write_text(f"{len(done)} prompts\n")
-    print("done", flush=True)
+
+def seal_generations(out, cfg, count):
+    atomic_json(out / "config.json", cfg)
+    path = out / "generations.jsonl"
+    atomic_json(out / "DONE", {"generation_hash": cfg["generation_hash"], "n_answers": count,
+                              "sha256": file_metadata({"path": str(path)}, path)["sha256"]})
+
+
+def main(argv=None):
+    return generate(parse_args(argv))
 
 
 if __name__ == "__main__":

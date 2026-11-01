@@ -1,0 +1,516 @@
+"""One sequential worker over a frozen work list. Recovery artifacts stay in home storage."""
+import argparse
+import fcntl
+import importlib.util
+import getpass
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import shlex
+from contextlib import contextmanager
+from pathlib import Path
+
+from experiments import canonical_hash
+from hf_data import (ANSWER_FIELDS, check_disjoint, complete_generations, file_metadata, load_jsonl,
+                     resolve_file, sibling, verify_adapter)
+
+ROOT = Path(__file__).resolve().parent
+
+
+def atomic_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    with temp.open("w") as handle:
+        json.dump(value, handle, indent=2, allow_nan=False)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    temp.replace(path)
+
+
+def read_json(path, default=None):
+    return json.loads(Path(path).read_text()) if Path(path).exists() else default
+
+
+@contextmanager
+def locked(path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f"another worker/writer holds {path}")
+        yield
+
+
+@contextmanager
+def report_errors(worker):
+    """Called only after acquiring the worker lock; never overwrite a competing worker's status."""
+    try:
+        yield
+    except Exception as exc:
+        state = read_json(Path(worker) / "status.json", {"runs": {}})
+        state.update(state="failed", last_error=str(exc), updated_at=time.time())
+        atomic_json(Path(worker) / "status.json", state)
+        raise
+
+
+def code_files(root=ROOT):
+    root = Path(root)
+    paths = list(root.glob("*.py"))
+    for folder in ("student", "teacher", "cluster"):
+        paths.extend((root / folder).glob("*.py"))
+        paths.extend((root / folder).glob("*.sbatch"))
+    return {str(p.relative_to(root)): file_metadata({"path": str(p)}, p)["sha256"] for p in sorted(paths)}
+
+
+def load_worklist(path, check_code=True):
+    work = read_json(path)
+    if not work or canonical_hash({k: v for k, v in work.items() if k != "worklist_hash"}) != work.get("worklist_hash"):
+        raise ValueError("frozen work list is missing or modified")
+    if work.get("owner") != getpass.getuser():
+        raise ValueError("frozen work list belongs to another account; create that person's own assignment")
+    if check_code and code_files(work["repo_root"]) != work["code_files"]:
+        raise ValueError("worker code changed since submission; restore the submitted code before resuming")
+    for entry in work["entries"]:
+        for plan in entry["plans"]:
+            for name in ("training", "generation", "detection"):
+                if canonical_hash(plan[name]) != plan[name + "_hash"]:
+                    raise ValueError(f"invalid frozen {name} identity")
+    return work
+
+
+def cached_inputs(entries, *, check_packages=True, persistent=False):
+    """Cache-only checks; never instantiate models or download on the login node."""
+    if check_packages:
+        missing = [p for p in ("torch", "transformers", "peft", "opacus", "scipy", "huggingface_hub", "tokenizers")
+                   if importlib.util.find_spec(p) is None]
+        if missing:
+            raise ValueError(f"missing packages in current module/venv: {', '.join(missing)}")
+    models, refs = {}, {}
+    for entry in entries:
+        for plan in entry["plans"]:
+            if not plan.get("validation"):
+                raise ValueError("every plan needs disjoint clean validation references")
+            for model in (plan["training"]["model"], plan["training"]["teacher"]):
+                models[canonical_hash(model)] = model
+            for ref in (plan["training"]["data"], sibling(plan["training"]["data"], "config.json"),
+                        plan["validation"], plan["generation"]["prompts"]):
+                refs[canonical_hash(ref)] = ref
+    result = []
+    for ref in refs.values():
+        path = resolve_file(ref, offline=True)
+        if persistent and not path.resolve().is_relative_to(Path.home().resolve()):
+            raise ValueError(f"input cache must live in persistent home storage: {path}")
+        result.append(file_metadata(ref, path))
+    from watermarks import from_run_config
+    for entry in entries:
+        for plan in entry["plans"]:
+            data_ref = plan["training"]["data"]
+            rows, metadata = load_jsonl(data_ref, ANSWER_FIELDS, offline=True)
+            val, _ = load_jsonl(plan["validation"], ("question_id", "question", "answer"), offline=True)
+            prompts, prompt_source = load_jsonl(plan["generation"]["prompts"], offline=True)
+            check_disjoint({"training": rows, "validation": val, "evaluation": prompts})
+            for expected, actual in ((plan["training"].get("data_sha256"), metadata["sha256"]),
+                                     (plan["generation"].get("prompts_sha256"), prompt_source["sha256"])):
+                if expected and expected != actual:
+                    raise ValueError("local input changed after recipe expansion")
+            teacher = read_json(resolve_file(sibling(data_ref, "config.json"), offline=True))
+            if from_run_config(teacher) != plan["detection"]["watermark"] or teacher["model"] != plan["training"]["teacher"]["repo_id"]:
+                raise ValueError("recipe teacher/watermark metadata differs from pinned data config")
+            if plan["training"]["batch_size"] > len(rows):
+                raise ValueError("training batch size exceeds available examples")
+            import math
+            milestones = [math.ceil(e * len(rows) / plan["training"]["batch_size"]) for e in entry["snapshot_epochs"]]
+            if len(set(milestones)) != len(milestones):
+                raise ValueError("combined snapshot epochs round to the same training step")
+    for model in models.values():
+        if Path(model["repo_id"]).is_dir():
+            folder = Path(model["repo_id"])
+            result.extend(file_metadata({"path": str(p.resolve())}, p) for p in sorted(folder.rglob("*")) if p.is_file())
+        else:
+            from huggingface_hub import snapshot_download
+            folder = Path(snapshot_download(model["repo_id"], revision=model["revision"], local_files_only=True))
+        if persistent and not folder.resolve().is_relative_to(Path.home().resolve()):
+            raise ValueError(f"model cache must live in persistent home storage: {folder}")
+        for name in ("config.json", "tokenizer_config.json", "tokenizer.json"):
+            if not (folder / name).is_file():
+                raise ValueError(f"cache missing {model}: {name}; download exact revision on login node")
+        weights = [folder / name for name in ("model.safetensors", "pytorch_model.bin") if (folder / name).is_file()]
+        for name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+            if (folder / name).exists():
+                weights.extend(folder / p for p in set(read_json(folder / name)["weight_map"].values()))
+        if not weights or any(not p.is_file() for p in weights):
+            raise ValueError(f"missing cached model weights/shards: {model}")
+    return sorted(result, key=lambda r: canonical_hash(r["reference"]))
+
+
+def training_complete(run, entry):
+    run = Path(run)
+    if not (run / "DONE").exists():
+        return False
+    cfg, done = read_json(run / "config.json"), read_json(run / "DONE")
+    if cfg["training_hash"] != entry["training_hash"] or done["training_hash"] != entry["training_hash"]:
+        raise ValueError("training DONE belongs to a different configuration")
+    if done["steps"] != cfg["total_steps"]:
+        raise ValueError("training DONE has a different final step")
+    if canonical_hash(cfg["scientific_config"]) != cfg["execution_hash"]:
+        raise ValueError("training execution configuration is modified")
+    # Match the trainer's exact epoch-to-step formula.
+    import math
+    labels = {math.ceil(e * cfg["n_examples"] / cfg["batch_size"]): f"epoch-{e:g}"
+              for e in sorted(entry["snapshot_epochs"])}
+    for folder in [run / "adapter"] + [run / "snapshots" / label for label in labels.values()]:
+        meta, _ = verify_adapter(folder)
+        if (meta is None or meta["training_hash"] != entry["training_hash"]
+                or meta["execution_hash"] != cfg["execution_hash"]):
+            raise ValueError("checkpoint completion metadata is inconsistent")
+        if cfg["mode"] == "dp" and (not meta["privacy_accounted"] or meta["epsilon"] is None):
+            raise ValueError("DP snapshot lacks accounted epsilon")
+        if folder.name == "adapter" and (meta["step"] != done["steps"] or meta["epsilon"] != done["epsilon"]):
+            raise ValueError("final adapter step/epsilon differs from DONE")
+    return True
+
+
+def evaluation_complete(run, plan, snapshot_epochs):
+    """Validate exactly the requested protocol, not merely the presence of an index."""
+    run = Path(run)
+    index = read_json(run / "evaluation_index.json", {"evaluations": []})
+    cfg = read_json(run / "config.json", {})
+    if not cfg:
+        return False
+    import math
+    labels = {math.ceil(e * cfg["n_examples"] / cfg["batch_size"]): f"epoch-{e:g}"
+              for e in sorted(snapshot_epochs)}
+    targets = {"base", "final", *labels.values()}
+    wanted_sampling = {k: plan["generation"][k] for k in ("temperature", "top_p", "max_new_tokens", "batch_size", "seed")}
+    found = set()
+    for record in index["evaluations"]:
+        if record["target"] not in targets:
+            continue
+        summary_path = Path(record["summary_path"])
+        summary_path = summary_path if summary_path.is_absolute() else run / summary_path
+        summary = read_json(summary_path)
+        if not summary or summary.get("status") != "complete":
+            continue
+        analysis = summary["evaluation_input"]
+        detector = analysis["detector"]
+        desired = {"threshold" if k == "z_threshold" else k: v for k, v in plan["detection"].items()
+                   if k not in {"generation_hash"}}
+        if any(detector.get(k) != v for k, v in desired.items()) or detector.get("order_seeds") != [0, 1, 2, 3, 4]:
+            continue
+        directory = Path(record["generation_dir"])
+        directory = directory if directory.is_absolute() else run / directory
+        if not (directory / "DONE").is_file():
+            continue  # A compatible extension may have invalidated its old seal before interruption.
+        gen, rows = complete_generations(directory)
+        protocol = gen["generation_input"]
+        if protocol["model"]["repo_id"] != cfg["model"] or protocol["model"]["revision"] != cfg["model_revision"]:
+            continue
+        if record["target"] != "base":
+            folder = run / "adapter" if record["target"] == "final" else run / "snapshots" / record["target"]
+            _, hashes = verify_adapter(folder)
+            if canonical_hash({"model": protocol["model"], "adapter_files": hashes}) != protocol["checkpoint_hash"]:
+                continue
+        if (protocol["sampling"] != wanted_sampling or protocol["prompts_source"]["reference"] != plan["generation"]["prompts"]
+                or summary["utility"]["reference_source"]["reference"] != plan["validation"]):
+            continue
+        if (canonical_hash(analysis) != record["evaluation_hash"] or summary["generation_hash"] != gen["generation_hash"]
+                or summary["checkpoint"]["checkpoint_hash"] != gen["target"]["checkpoint_hash"]):
+            raise ValueError("evaluation completion identity is corrupt")
+        if record["target"] != "base" and summary["training_hash"] != plan["training_hash"]:
+            raise ValueError("evaluation references a different training configuration")
+        # Question count and current pinned bytes matter even when an older evaluation exists.
+        pool, prompts_source = load_jsonl(plan["generation"]["prompts"], offline=True)
+        _, val_source = load_jsonl(plan["validation"], ("question_id", "question", "answer"), offline=True)
+        wanted = plan["generation"]["n_prompts"] or len(pool)
+        if record["target"] not in {"base", "final"}:
+            wanted = min(wanted, 128)
+        selected = sorted(rows, key=lambda r: r["prompt_index"])[:wanted]
+        if (len(selected) != wanted or summary["evidence"]["n_answers"] != wanted
+                or analysis["selected_answers_sha256"] != canonical_hash(selected)
+                or protocol["prompts_source"] != prompts_source or summary["utility"]["reference_source"] != val_source):
+            continue
+        found.add(record["target"])
+    return targets <= found
+
+
+def upload_complete(run, repo):
+    receipt = read_json(Path(run) / "upload_receipts.json", {}).get(repo)
+    current = read_json(Path(run) / "upload_receipt.json")
+    if current and current.get("repo") == repo:
+        receipt = current
+    if not repo or not receipt or receipt.get("repo") != repo or not receipt.get("commit_oid") or not receipt.get("private"):
+        return False
+    from upload import upload_plan, stopped_writers
+    import hashlib
+    with stopped_writers(run):
+        _, files = upload_plan(run, repo)
+    digest = canonical_hash({k: hashlib.sha256(v).hexdigest() for k, v in sorted(files.items())})
+    return receipt["artifact_hash"] == digest
+
+
+def manifest_path(worker, plan):
+    path = Path(worker) / "manifests" / (canonical_hash(plan) + ".json")
+    if path.exists() and read_json(path) != plan:
+        raise ValueError("immutable stage manifest differs")
+    if not path.exists():
+        atomic_json(path, plan)
+    return path
+
+
+def stage_commands(work, entry, worker):
+    run = Path(work["runs_root"]) / entry["run_id"]
+    training = {**entry["plans"][0], "snapshot_epochs": entry["snapshot_epochs"]}
+    commands = [("train", [sys.executable, "-m", "student.train", "--run-dir", str(run),
+                            "--manifest", str(manifest_path(worker, training))])]
+    for plan in entry["plans"]:
+        commands.append(("evaluate:" + canonical_hash(plan)[:12], [sys.executable, "evaluate.py", "--train-run", str(run),
+                         "--manifest", str(manifest_path(worker, plan)), "--snapshots", "all"]))
+    for repo in sorted({p["output_repo"] for p in entry["plans"] if p.get("output_repo")}):
+        commands.append(("upload:" + repo, [sys.executable, "upload.py", str(run), "--repo", repo]))
+    return commands
+
+
+class Interrupted(Exception):
+    pass
+
+
+class Stop:
+    requested = False
+    signum = None
+
+    def receive(self, signum, _frame):
+        self.requested, self.signum = True, signum
+
+
+def run_child(command, stop, *, cwd=ROOT, grace=540):
+    env = dict(os.environ, HF_HUB_OFFLINE="0" if Path(command[1]).name == "upload.py" else "1",
+               HF_HUB_DOWNLOAD_TIMEOUT="15", HF_HUB_ETAG_TIMEOUT="15")
+    child = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True)
+    sent_at = None
+    while child.poll() is None:
+        if stop.requested and sent_at is None:
+            os.killpg(child.pid, signal.SIGTERM)
+            sent_at = time.monotonic()
+        if sent_at is not None and time.monotonic() - sent_at > grace:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+            raise RuntimeError("child exceeded checkpoint grace; no automatic continuation; inspect recovery artifacts")
+        time.sleep(.1)
+    if stop.requested and child.returncode in (0, -signal.SIGTERM):
+        raise Interrupted("time-limit warning: child exited and released its locks")
+    if child.returncode:
+        raise RuntimeError(f"stage exit {child.returncode}: {command}")
+
+
+def sbatch_command(work, worklist, *, predecessor=None, retry_failed=False):
+    worker = Path(worklist).resolve().parent
+    command = ["sbatch", "--parsable", "--nodes=1", "--gres=gpu:1", "--ntasks=1",
+               "--partition=gtx", "--exclude=cook033", "--cpus-per-task=4", "--mem=24G",
+               "--time=00:05:00" if work.get("smoke") else "--time=01:25:00",
+               "--signal=B:USR1@120" if work.get("smoke") else "--signal=B:USR1@600",
+               "--job-name=dpw-" + work["assignment_hash"][:12], "--chdir=" + work["repo_root"],
+               "--output=" + str(worker / "slurm-%j.out")]
+    command.append("--requeue" if work["continuation"] == "requeue" else "--no-requeue")
+    if predecessor:
+        command.append("--dependency=afterany:" + str(predecessor))
+    command.extend([str(Path(work["repo_root"]) / "cluster" / "pipeline.sbatch"), "--work-list", str(Path(worklist).resolve())])
+    if retry_failed:
+        command.append("--retry-failed")
+    return command
+
+
+def accepted_job(output):
+    value = output.strip().split(";")[0]
+    if not value.isdigit():
+        raise ValueError(f"Slurm did not return a parsable job ID: {output!r}; inspect squeue before retrying")
+    return value
+
+
+def arrange_continuation(work, worklist, *, execute=subprocess.check_output):
+    job = os.environ.get("SLURM_JOB_ID")
+    if not job or not job.isdigit():
+        raise ValueError("continuation requires a Slurm job ID")
+    mode = work["continuation"]
+    if mode == "none":
+        return {"state": "manual_resume_required"}
+    restart = int(os.environ.get("SLURM_RESTART_COUNT", "0"))
+    token = f"{job}:{restart}"
+    path = Path(worklist).parent / "continuations.json"
+    records = read_json(path, {})
+    if token in records:
+        if records[token]["state"] == "accepted":
+            return records[token]
+        raise ValueError("continuation already requested/ambiguous; inspect squeue, do not submit another successor")
+    command = ["scontrol", "requeue", job] if mode == "requeue" else sbatch_command(work, worklist, predecessor=job)
+    record = {"state": "requesting", "predecessor": job, "restart": restart, "mode": mode, "command": command}
+    records[token] = record
+    atomic_json(path, records)  # Persist intent before a possibly successful but disconnected sbatch.
+    try:
+        output = execute(command, text=True, stderr=subprocess.STDOUT)
+        record.update(state="accepted", successor=job if mode == "requeue" else accepted_job(output))
+        atomic_json(path, records)
+        return record
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        record.update(state="unconfirmed", error=str(exc))
+        atomic_json(path, records)
+        raise
+
+
+def run_pipeline(work, worklist, stop, *, retry_failed=False, uploads_only=False, runner=run_child):
+    worker = Path(worklist).resolve().parent
+    state = read_json(worker / "status.json", {"runs": {}})
+    state.update(state="running", job_id=os.environ.get("SLURM_JOB_ID"), operation=None,
+                 scientific_utility_gate="unconfigured", last_error=None)
+    def save():
+        state["updated_at"] = time.time()
+        atomic_json(worker / "status.json", state)
+    if retry_failed:
+        for item in state["runs"].values():
+            if item.get("state") == "failed":
+                item.update(state="pending", last_error=None)
+    save()
+    for entry in work["entries"]:
+        run = Path(work["runs_root"]) / entry["run_id"]
+        item = state["runs"].setdefault(entry["training_hash"], {"run_id": entry["run_id"], "state": "pending"})
+        if item.get("state") == "failed":
+            continue
+        if stop.requested:
+            raise Interrupted()
+        try:
+            with locked(run / ".pipeline.lock"):
+                commands = stage_commands(work, entry, worker)
+                for operation, command in commands:
+                    if stop.requested:
+                        raise Interrupted()
+                    if operation == "train":
+                        complete = training_complete(run, entry)
+                    elif operation.startswith("evaluate:"):
+                        plan = next(p for p in entry["plans"] if canonical_hash(p).startswith(operation.split(":")[1]))
+                        complete = evaluation_complete(run, plan, entry["snapshot_epochs"])
+                    else:
+                        complete = upload_complete(run, operation.split(":", 1)[1])
+                    if complete:
+                        continue
+                    if uploads_only and not operation.startswith("upload:"):
+                        raise ValueError("compute artifacts are incomplete; uploads-only cannot train/evaluate on login node")
+                    state.update(operation=operation, current_run=entry["run_id"])
+                    item.update(state="compute_complete" if operation.startswith("upload:") else "running", operation=operation)
+                    save()
+                    try:
+                        runner(command, stop, cwd=work["repo_root"])
+                        if operation.startswith("upload:"):
+                            receipts = read_json(run / "upload_receipts.json", {})
+                            receipt = read_json(run / "upload_receipt.json")
+                            if receipt and receipt.get("repo") == operation.split(":", 1)[1]:
+                                receipts[receipt["repo"]] = receipt
+                                atomic_json(run / "upload_receipts.json", receipts)
+                    except Interrupted:
+                        item["state"] = "interrupted"
+                        state["state"] = "interrupted"
+                        save()
+                        raise
+                    except Exception as exc:
+                        if not operation.startswith("upload:"):
+                            raise
+                        item.update(state="upload_pending", last_error=str(exc))
+                        save()
+                        continue  # Preserve completed compute; do not keep allocating GPUs for network retries.
+                    if operation == "train" and not training_complete(run, entry):
+                        raise ValueError("training exited without a complete adapter/DONE")
+                    if operation.startswith("evaluate:") and not evaluation_complete(run, plan, entry["snapshot_epochs"]):
+                        raise ValueError("evaluation exited without the requested complete artifacts")
+                repos = {p["output_repo"] for p in entry["plans"] if p.get("output_repo")}
+                missing = [repo for repo in sorted(repos) if not upload_complete(run, repo)]
+                item["state"] = "fully_complete" if repos and not missing else "upload_pending"
+                item["pending_uploads"] = [shlex.join(["python", "upload.py", str(run), "--repo", repo]) for repo in missing]
+                if not repos:
+                    item["last_error"] = "output_repo_prefix is unconfigured; compute complete, publication pending"
+        except Interrupted:
+            state["state"] = "interrupted"
+            save()
+            raise
+        except Exception as exc:
+            item.update(state="failed", last_error=str(exc))
+            state["last_error"] = str(exc)
+        save()
+    values = [v["state"] for v in state["runs"].values()]
+    state.update(state="failed" if "failed" in values else "upload_pending" if "upload_pending" in values else "fully_complete",
+                 operation=None, current_run=None)
+    save()
+    return state
+
+
+def progress_digest(work):
+    """Detect a time-limit loop that makes no durable progress; no checkpoint unpickling."""
+    progress = []
+    for entry in work["entries"]:
+        run = Path(work["runs_root"]) / entry["run_id"]
+        progress.append(read_json(run / "checkpoint_info.json"))
+        progress.append(read_json(run / "DONE"))
+        progress.append(read_json(run / "evaluation_index.json"))
+        for path in sorted((run / "evaluations").glob("**/generations.jsonl")):
+            progress.append((str(path), path.stat().st_size))
+        progress.append(read_json(run / "upload_receipt.json"))
+    # Base collection can be the first interrupted stage of an otherwise completed run.
+    for path in sorted((Path(work["runs_root"]) / "base-evaluations").glob("*/generations.jsonl")):
+        progress.append((str(path), path.stat().st_size))
+    return canonical_hash(progress)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--work-list", required=True)
+    parser.add_argument("--retry-failed", action="store_true")
+    parser.add_argument("--uploads-only", action="store_true")
+    parser.add_argument("--local", action="store_true", help="explicit local fixture/pilot execution, never implicit on login node")
+    args = parser.parse_args(argv)
+    work = load_worklist(args.work_list)
+    worker = Path(args.work_list).resolve().parent
+    stop = Stop()
+    for signum in (signal.SIGUSR1, signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, stop.receive)
+    with locked(worker / ".worker.lock"), report_errors(worker):
+        if work.get("smoke"):
+            from cluster.smoke import run_smoke
+            return run_smoke(work, args.work_list, stop)
+        if not args.local and not args.uploads_only:
+            if not os.environ.get("SLURM_JOB_ID"):
+                parser.error("compute requires a Slurm allocation; login node supports --uploads-only")
+            import torch
+            if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+                raise ValueError("expected exactly one Slurm-visible CUDA GPU; refusing CPU fallback")
+        if not args.uploads_only:
+            inputs = cached_inputs(work["entries"], persistent=not args.local)
+            if inputs != work["inputs"]:
+                raise ValueError("cached inputs differ from the frozen content digests")
+        before = progress_digest(work)
+        try:
+            state = run_pipeline(work, args.work_list, stop, retry_failed=args.retry_failed, uploads_only=args.uploads_only)
+        except Interrupted:
+            state = read_json(worker / "status.json", {})
+            state["state"] = "interrupted"
+            atomic_json(worker / "status.json", state)
+            if args.local or args.uploads_only:
+                return 75
+            if stop.signum != signal.SIGUSR1:
+                print("Stopped without a time-limit warning; no automatic continuation", flush=True)
+                return 75  # scancel/SIGTERM must never resurrect a canceled job.
+            if progress_digest(work) == before:
+                state.update(state="failed", last_error="time limit without durable progress; inspect checkpoint/batch duration before manual retry")
+                atomic_json(worker / "status.json", state)
+                raise ValueError(state["last_error"])
+            continuation = arrange_continuation(work, args.work_list)
+            print(f"continuation: {continuation}", flush=True)
+            return 0 if continuation["state"] == "accepted" else 75
+    return 1 if state["state"] == "failed" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

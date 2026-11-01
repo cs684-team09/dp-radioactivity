@@ -19,20 +19,29 @@ from transformers import (AutoModelForCausalLM, AutoTokenizer, GenerationConfig,
                           TemperatureLogitsWarper, TopPLogitsWarper)
 
 import config
-from kgw import GreenList, KGWLogitsProcessor
+from hf_data import exact_revision, load_jsonl, reference
+from watermarks import REGISTRY, create_watermark, kgw_config, validate_watermark
 
 # Settings that change the outputs: a resumed run must match the existing config.json on these.
 FIXED = ["model", "prompts", "delta", "gamma", "key", "system_prompt", "temperature", "top_p", "max_new_tokens",
          "batch_size", "seed", "fp16", "vocab_size"]
+PINNED = ["model_revision", "student_revision", "prompts_source", "watermark"]
 
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run-dir", required=True)
-    p.add_argument("--prompts", default="data/eli5/pool.jsonl", help='jsonl with {"question_id", "question"}')
+    p.add_argument("--prompts", default="data/eli5/pool.jsonl", help="local JSONL, reference JSON, or pinned HF repo")
     p.add_argument("--n-prompts", type=int, default=20000)
     p.add_argument("--delta", type=float, default=0.0, help="watermark strength; 0 = no watermark")
     p.add_argument("--model", default=config.TEACHER)
+    p.add_argument("--model-revision", type=exact_revision, help="exact teacher model commit")
+    p.add_argument("--student-revision", type=exact_revision, help="exact student tokenizer commit")
+    p.add_argument("--prompts-revision", type=exact_revision, help="exact HF dataset commit")
+    p.add_argument("--prompts-filename", default="pool.jsonl", help="file in HF prompt repo")
+    p.add_argument("--watermark", choices=REGISTRY, default="kgw")
+    p.add_argument("--key", type=int, default=config.KEY)
+    p.add_argument("--gamma", type=float, default=config.GAMMA)
     p.add_argument("--batch-size", type=int, default=12, help="12 fits SmolLM2-1.7B with 512 new tokens in 11 GB")
     p.add_argument("--fp16", action="store_true")
     return p.parse_args()
@@ -51,8 +60,9 @@ def git_commit():
 
 def load_prompts(path, n):
     """The first n (question_id, question) pairs of a prep_eli5.py file."""
-    with open(path) as f:
-        rows = [json.loads(line) for _, line in zip(range(n), f)]
+    ref = path if isinstance(path, dict) else reference(path)
+    rows, _ = load_jsonl(ref)
+    rows = rows[:n]
     if len(rows) < n:
         raise SystemExit(f"{path} has only {len(rows)} questions, asked for {n}")
     return [(r["question_id"], r["question"]) for r in rows]
@@ -84,23 +94,35 @@ def main():
     print(f"git commit: {git_commit()}", flush=True)
     print(f"model: {args.model}, delta: {args.delta}, batch size: {args.batch_size}", flush=True)
 
+    prompts_ref = reference(args.prompts, args.prompts_filename, args.prompts_revision)
+    prompt_rows, prompts_source = load_jsonl(prompts_ref)
+    if args.n_prompts <= 0 or len(prompt_rows) < args.n_prompts:
+        raise SystemExit(f"need {args.n_prompts} questions; input contains {len(prompt_rows)}")
+    prompts = [(r["question_id"], r["question"]) for r in prompt_rows[:args.n_prompts]]
+    watermark_spec = validate_watermark({"algorithm": args.watermark,
+                                         "parameters": kgw_config(args.delta, args.key, args.gamma)["parameters"]})
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"device: {torch.cuda.get_device_name() if device == 'cuda' else 'cpu'}", flush=True)
-    tok = AutoTokenizer.from_pretrained(args.model, padding_side="left")
+    tok = AutoTokenizer.from_pretrained(args.model, revision=args.model_revision, padding_side="left")
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    config.check_tokenizers(tok, AutoTokenizer.from_pretrained(config.STUDENT))
+    config.check_tokenizers(tok, AutoTokenizer.from_pretrained(config.STUDENT, revision=args.student_revision))
     dtype = torch.float16 if args.fp16 else torch.float32
-    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
+    model = AutoModelForCausalLM.from_pretrained(args.model, revision=args.model_revision, dtype=dtype).to(device).eval()
+    watermark = create_watermark(watermark_spec, model.config.vocab_size)
 
     cfg = {k: v for k, v in vars(args).items() if k != "run_dir"}
     cfg.update(system_prompt=config.SYSTEM_PROMPT, temperature=config.TEMPERATURE, top_p=config.TOP_P,
-               max_new_tokens=config.MAX_NEW_TOKENS, seed=config.SEED, key=config.KEY, gamma=config.GAMMA,
+               max_new_tokens=config.MAX_NEW_TOKENS, seed=config.SEED, key=args.key, gamma=args.gamma,
                context_width=1, vocab_size=model.config.vocab_size)
+    cfg.update(prompts_source=prompts_source, watermark=watermark_spec,
+               model_revision=getattr(model.config, "_commit_hash", None) or args.model_revision)
     cfg_path = run / "config.json"
     if cfg_path.exists():
         old = json.loads(cfg_path.read_text())
-        diff = {k: (old.get(k), cfg[k]) for k in FIXED if old.get(k) != cfg[k]}
+        diff = {k: (old.get(k), cfg[k]) for k in FIXED + [k for k in PINNED if k in old]
+                if old.get(k) != cfg[k]}
         if diff:
             raise SystemExit(f"{cfg_path} doesn't match these settings (old, new): {diff}")
     cfg["git_commit"] = git_commit()
@@ -108,8 +130,7 @@ def main():
 
     # The watermark goes on the raw logits, then temperature and top-p. The model's own
     # generation_config is replaced so none of its defaults add more sampling processors.
-    green = GreenList(config.KEY, config.GAMMA, model.config.vocab_size)
-    processors = LogitsProcessorList([KGWLogitsProcessor(green, args.delta),
+    processors = LogitsProcessorList([*watermark.generation_processors(),
                                       TemperatureLogitsWarper(config.TEMPERATURE),
                                       TopPLogitsWarper(config.TOP_P)])
     model.generation_config = GenerationConfig(
@@ -119,7 +140,6 @@ def main():
 
     out = run / "generations.jsonl"
     done = load_done_ids(out, key="question_id")
-    prompts = load_prompts(args.prompts, args.n_prompts)
     batches = [prompts[i:i + args.batch_size] for i in range(0, len(prompts), args.batch_size)]
     print(f"{len(done)}/{len(prompts)} questions already done", flush=True)
 
