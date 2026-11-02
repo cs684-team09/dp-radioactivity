@@ -71,30 +71,33 @@ def model_ref(value, label, ready):
             else value["revision"]}
 
 
-def data_ref(value, base, ready):
+def data_ref(value, base, ready, deferred=()):
     ref = validate_reference(value, allow_placeholders=not ready)
     if "path" in ref:
         path = Path(ref["path"]).expanduser()
         ref["path"] = str((base / path).resolve() if not path.is_absolute() else path.resolve())
-        if not Path(ref["path"]).is_file():
+        if ref["path"] not in deferred and not Path(ref["path"]).is_file():
             raise ValueError(f"local input does not exist: {ref['path']}")
     return ref
 
 
-def content_digest(ref):
-    return file_metadata(ref, ref["path"])["sha256"] if "path" in ref else None
+def content_digest(ref, deferred=()):
+    return file_metadata(ref, ref["path"])["sha256"] if "path" in ref and ref["path"] not in deferred else None
 
 
 def expand_recipe(spec, *, base_dir=".", ready=False):
     """No network calls. ready=True rejects every unresolved HF revision."""
     fields(spec, {"name", "student", "teacher", "datasets", "training_defaults", "training",
-                  "seeds", "generation", "detection", "validation", "snapshot_epochs", "output_repo_prefix"},
+                  "seeds", "generation", "detection", "validation", "snapshot_epochs", "output_repo_prefix", "preparation"},
            "recipe", ("name", "student", "teacher", "datasets", "training", "seeds", "generation"))
     if not isinstance(spec["name"], str) or not re.fullmatch(r"[A-Za-z0-9_-]+", spec["name"]):
         raise ValueError("name must contain only letters, digits, underscores, and hyphens")
     base = Path(base_dir)
     student = model_ref(spec["student"], "student", ready)
     teacher = model_ref(spec["teacher"], "teacher", ready)
+    from prepare_data import describe, deferred_paths
+    preparation = describe({**spec, "student": student, "teacher": teacher}, base, ready)
+    deferred = deferred_paths(preparation) if preparation else set()
     defaults = spec.get("training_defaults", {})
     fields(defaults, TRAIN_DEFAULTS, "training_defaults")
     defaults = {**TRAIN_DEFAULTS, **defaults}
@@ -118,6 +121,8 @@ def expand_recipe(spec, *, base_dir=".", ready=False):
         raise ValueError("lora_targets must be a nonempty string list")
     for key in ("epochs", "lr", "warmup_ratio", "weight_decay", "lora_dropout", "max_grad_norm", "dp_delta"):
         defaults[key] = float(defaults[key])
+    if preparation and defaults["batch_size"] > preparation["train_size"]:
+        raise ValueError("training batch_size exceeds preparation train_size")
     seeds = spec["seeds"]
     if not isinstance(seeds, list) or not seeds:
         raise ValueError("seeds must be a nonempty integer list")
@@ -136,7 +141,7 @@ def expand_recipe(spec, *, base_dir=".", ready=False):
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name in names:
             raise ValueError("dataset names must be unique simple labels")
         names.add(name)
-        ref = data_ref(dataset["data"], base, ready)
+        ref = data_ref(dataset["data"], base, ready, deferred)
         wm = validate_watermark(dataset["watermark"])
         if "fraction" in dataset:
             number(dataset["fraction"], "watermarked fraction", maximum=1)
@@ -164,14 +169,16 @@ def expand_recipe(spec, *, base_dir=".", ready=False):
 
     fields(spec["generation"], {*GEN_DEFAULTS, "prompts"}, "generation", ("prompts",))
     gen = {**GEN_DEFAULTS, **spec["generation"]}
-    gen["prompts"] = data_ref(gen["prompts"], base, ready)
-    gen["prompts_sha256"] = content_digest(gen["prompts"])
+    gen["prompts"] = data_ref(gen["prompts"], base, ready, deferred)
+    gen["prompts_sha256"] = content_digest(gen["prompts"], deferred)
     for key in ("temperature", "max_new_tokens", "batch_size"):
         number(gen[key], key, strict=True, integer=key != "temperature")
     number(gen["seed"], "generation seed", integer=True)
     number(gen["top_p"], "top_p", strict=True, maximum=1)
     if gen["n_prompts"] is not None:
         number(gen["n_prompts"], "n_prompts", integer=True, strict=True)
+        if preparation and gen["n_prompts"] > preparation["evaluation_size"]:
+            raise ValueError("generation n_prompts exceeds preparation evaluation_size")
     for key in ("temperature", "top_p"):
         gen[key] = float(gen[key])
     fields(spec.get("detection", {}), DETECT_DEFAULTS, "detection")
@@ -193,7 +200,7 @@ def expand_recipe(spec, *, base_dir=".", ready=False):
         raise ValueError("snapshot_epochs must be a list")
     for milestone in snapshots:
         number(milestone, "snapshot epoch", strict=True, maximum=defaults["epochs"])
-    validation = data_ref(spec["validation"], base, ready) if spec.get("validation") else None
+    validation = data_ref(spec["validation"], base, ready, deferred) if spec.get("validation") else None
     output_prefix = spec.get("output_repo_prefix")
     if output_prefix is not None and (not isinstance(output_prefix, str)
                                       or not re.fullmatch(r"[\w.-]+/[\w.-]+", output_prefix)):
@@ -204,13 +211,15 @@ def expand_recipe(spec, *, base_dir=".", ready=False):
         # Detection key/strength is metadata of the teacher dataset, not student generation bias.
         setting = {k: float(v) if k in {"epsilon", "matched_epsilon"} else v for k, v in setting.items()}
         train = {**copy.deepcopy(defaults), **setting, "seed": seed, "data": ref,
-                 "data_sha256": content_digest(ref), "model": student, "teacher": teacher,
+                 "data_sha256": content_digest(ref, deferred), "model": student, "teacher": teacher,
                  "system_prompt": config.SYSTEM_PROMPT, "tokenizer_policy": "same-vocab-and-chat-template-v1"}
         if setting["mode"] == "standard":
             train.pop("dp_delta")
         # Fractions describe already-built input files. Mixing is implemented in Phase 2.
         if fraction is not None:
             train["watermarked_fraction"] = fraction
+        if preparation:
+            train["preparation_hash"] = canonical_hash(preparation)
         th = canonical_hash(train)
         if th in seen:
             raise ValueError("recipe contains duplicate equivalent training configurations")
@@ -227,7 +236,8 @@ def expand_recipe(spec, *, base_dir=".", ready=False):
                      "training_hash": th, "training": train, "generation_hash": gh, "generation": generation,
                      "detection_hash": dh, "detection": det,
                      "validation": validation, "snapshot_epochs": snapshots,
-                     "output_repo": f"{output_prefix}-{run_id}" if output_prefix else None})
+                     "output_repo": f"{output_prefix}-{run_id}" if output_prefix else None,
+                     **({"preparation": preparation} if preparation else {})})
     return sorted(runs, key=lambda r: r["label"])
 
 
@@ -349,7 +359,7 @@ def slurm_cluster():
 
 
 def submit_work(args):
-    from pipeline import atomic_json, cached_inputs, locked, sbatch_command, accepted_job
+    from pipeline import atomic_json, check_cache_presence, locked, sbatch_command, accepted_job
     mode = args.continuation
     if mode == "auto":
         proof = json.loads(Path(args.cook_proof).read_text()) if args.cook_proof else {}
@@ -367,9 +377,7 @@ def submit_work(args):
         print(f"  {entry['run_id']} ({len(entry['plans'])} evaluation plan(s))")
     print(shlex.join(command))
     if args.check_caches or not args.dry_run:
-        inputs = cached_inputs(work["entries"], persistent=not args.dry_run)
-    else:
-        inputs = None
+        check_cache_presence(work["entries"], persistent=not args.dry_run)
     if args.dry_run:
         print("DRY RUN: no files or jobs created. Preview permits unresolved pins; --check-caches requires real cached inputs.")
         if mode != "none":
@@ -391,7 +399,8 @@ def submit_work(args):
         for receipt in (Path(work["runs_root"]) / "workers").glob("*/submission.json"):
             if json.loads(receipt.read_text()).get("state") == "requesting":
                 raise ValueError(f"unconfirmed submission {receipt}; reconcile squeue before retrying")
-        work["inputs"] = inputs
+        # Corpus fingerprints/validation are captured once by the allocated worker.
+        work["inputs"] = None
         work["worklist_hash"] = canonical_hash(work)
         if worklist.exists():
             if json.loads(worklist.read_text()) != work:
@@ -410,7 +419,7 @@ def submit_work(args):
 
 
 def status_work(args):
-    from pipeline import read_json, training_complete, evaluation_complete, upload_complete
+    from pipeline import read_json
     sources = {str(Path(s).resolve()) for s in args.specs}
     found = []
     for path in sorted((Path(args.runs_root) / "workers").glob("*/worklist.json")):
@@ -420,23 +429,11 @@ def status_work(args):
         state = read_json(path.parent / "status.json", {"state": "not_started", "runs": {}})
         receipt = read_json(path.parent / "submission.json", {})
         print(f"{work['assignment_hash'][:12]} shard {work.get('shard_index', 0)}/{work.get('num_shards', 1)} "
-              f"job={state.get('job_id') or receipt.get('job_id', '-')} {state['state']} "
+              f"job={state.get('job_id') or receipt.get('job_id', '-')} recorded_state={state['state']} "
               f"{state.get('current_run') or ''} {state.get('operation') or ''}")
         for entry in work["entries"]:
             item = state["runs"].get(entry["training_hash"], {})
-            observed = item.get("state", "pending")
-            run = Path(work["runs_root"]) / entry["run_id"]
-            if observed not in {"running", "failed", "interrupted"} and (run / "DONE").exists():
-                try:
-                    compute = training_complete(run, entry) and all(evaluation_complete(run, p, entry["snapshot_epochs"])
-                                                                    for p in entry["plans"])
-                    repos = {p["output_repo"] for p in entry["plans"] if p.get("output_repo")}
-                    observed = ("fully_complete" if repos and all(upload_complete(run, repo) for repo in repos)
-                                else "upload_pending") if compute else "compute_incomplete"
-                except (ValueError, OSError, KeyError, ImportError) as exc:
-                    observed = "artifact_check_unavailable"
-                    print(f"    {exc}")
-            print(f"  {entry['run_id']}: {observed}")
+            print(f"  {entry['run_id']}: {item.get('state', 'pending')}")
             if item.get("last_error"):
                 print(f"    {item['last_error']}")
             for command in item.get("pending_uploads", []):
@@ -452,6 +449,11 @@ def status_work(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    load = commands.add_parser("load", help="download pinned inputs only; no corpus parsing or model/tokenizer execution")
+    load.add_argument("spec", help="source recipe; all experiment choices come from this JSON and --set")
+    load.add_argument("--out", help="write an immutable resolved recipe with exact HF revisions")
+    load.add_argument("--set", action="append", default=[], dest="overrides", metavar="PATH=VALUE",
+                      help="override any recipe field before loading, e.g. training_defaults.epochs=1 or seeds=[0]")
     expand = commands.add_parser("expand", help="preview concrete runs; no training or Slurm submission")
     expand.add_argument("spec")
     expand.add_argument("--seed", type=int)
@@ -478,6 +480,11 @@ def main(argv=None):
     status.add_argument("--slurm", action="store_true")
     args = parser.parse_args(argv)
     try:
+        if args.command == "load":
+            if os.environ.get("SLURM_JOB_ID"):
+                raise ValueError("run download-only load on the login node before submission, not inside a compute job")
+            from prepare_data import load_recipe
+            return load_recipe(args.spec, args.out, args.overrides)
         if args.command == "submit":
             return submit_work(args)
         if args.command == "status":
@@ -495,6 +502,8 @@ def main(argv=None):
             print(f"{run['run_id']}  {run['label']}  generation={run['generation_hash'][:12]} "
                   f"detection={run['detection_hash'][:12]}")
         print(f"{sum(len(r['snapshot_epochs']) for r in runs)} requested intermediate snapshots")
+        for description in {canonical_hash(r["preparation"]): r["preparation"] for r in runs if r.get("preparation")}.values():
+            print(f"Allocated preparation stage: {description['kind']} -> {description['output_dir']}")
         if not args.validate_inputs and not args.write_manifests:
             print("Preview allows REPLACE_* revisions; use --validate-inputs before saving/execution.")
         if args.write_manifests:

@@ -1,0 +1,141 @@
+{
+  "name": "paired-teacher-study",
+  "student": {
+    "repo_id": "HuggingFaceTB/SmolLM2-360M-Instruct",
+    "revision": "main"
+  },
+  "teacher": {
+    "repo_id": "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+    "revision": "main"
+  },
+  "datasets": [
+    {
+      "name": "clean",
+      "data": {
+        "path": "prepared/clean/train.jsonl"
+      },
+      "watermark": {
+        "algorithm": "kgw",
+        "parameters": {
+          "key": 15485863,
+          "gamma": 0.25,
+          "delta": 0
+        }
+      }
+    },
+    {
+      "name": "kgw-d2",
+      "data": {
+        "path": "prepared/watermarked/train.jsonl"
+      },
+      "watermark": {
+        "algorithm": "kgw",
+        "parameters": {
+          "key": 15485863,
+          "gamma": 0.25,
+          "delta": 2
+        }
+      }
+    }
+  ],
+  "training_defaults": {
+    "epochs": 1,
+    "batch_size": 4,
+    "micro_batch_size": 1,
+    "lora_r": 2,
+    "lora_alpha": 4,
+    "lora_targets": [
+      "q_proj",
+      "v_proj"
+    ],
+    "max_len": 640
+  },
+  "training": [
+    {
+      "mode": "standard"
+    },
+    {
+      "mode": "dp",
+      "epsilon": 8
+    },
+    {
+      "mode": "dp",
+      "epsilon": 3
+    },
+    {
+      "mode": "dp",
+      "epsilon": 1
+    }
+  ],
+  "seeds": [
+    0
+  ],
+  "generation": {
+    "prompts": {
+      "path": "prepared/evaluation.jsonl"
+    },
+    "batch_size": 2,
+    "max_new_tokens": 64,
+    "n_prompts": 8
+  },
+  "detection": {
+    "budgets": [
+      8,
+      16,
+      32,
+      64
+    ],
+    "wrong_keys": [
+      42
+    ],
+    "min_tokens": 1,
+    "min_answer_tokens": 0
+  },
+  "validation": {
+    "path": "prepared/validation.jsonl"
+  },
+  "snapshot_epochs": [],
+  "output_repo_prefix": null,
+  "preparation": {
+    "kind": "paired_teacher_v1",
+    "sources": {
+      "clean": {
+        "data": {
+          "repo_id": "cs684-team09/eli5-1.7b-kgw-delta0",
+          "revision": "main",
+          "filename": "generations.jsonl"
+        },
+        "config": {
+          "repo_id": "cs684-team09/eli5-1.7b-kgw-delta0",
+          "revision": "main",
+          "filename": "config.json"
+        }
+      },
+      "watermarked": {
+        "data": {
+          "repo_id": "cs684-team09/eli5-1.7b-kgw-delta2",
+          "revision": "main",
+          "filename": "generations.jsonl"
+        },
+        "config": {
+          "repo_id": "cs684-team09/eli5-1.7b-kgw-delta2",
+          "revision": "main",
+          "filename": "config.json"
+        }
+      }
+    },
+    "output_dir": "prepared",
+    "train_size": 16,
+    "validation_size": 4,
+    "evaluation_size": 8,
+    "seed": 42,
+    "selection": "random",
+    "filters": {
+      "min_answer_tokens": 200,
+      "max_answer_tokens": 512,
+      "require_eos": true,
+      "repetition": true,
+      "list_formatting": true
+    }
+  }
+}

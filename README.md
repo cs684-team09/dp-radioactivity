@@ -6,8 +6,115 @@ CS684 team project: does a KGW text watermark survive distillation into a studen
 - **Teacher:** SmolLM2-1.7B-Instruct answers ELI5 questions, with a KGW watermark at several strengths (δ = 0, 1, 2, 4).
 - **Student:** SmolLM2-360M-Instruct, fine-tuned (with DP-SGD) on those answers.
 
-This README covers the **teacher** side: question sets, generation, filtering and watermark detection.
-The student side (DP-SGD training) is in `student/`.
+The repository includes teacher generation, student training, watermark evaluation, and a recipe-driven Cook
+pipeline. Experiment choices belong in JSON recipes or command-line overrides; Python does not select a special
+experiment profile.
+
+## Load, expand, and run any recipe
+
+After updating the code on Cook, load the existing module/venv and authenticate to HF once:
+
+```bash
+module purge
+module load llm-r580-llamacpp/2026.10
+source ~/venvs/cs684/bin/activate
+hf auth login
+```
+
+Issue these three commands **on the login node**:
+
+```bash
+# 1. Resolve the recipe's HF revisions and download inputs. No corpus processing.
+HF_HUB_OFFLINE=0 python experiments.py load experiments/specs/paired.json \
+  --out runs/my-study/spec.json
+
+# 2. Preview the configurations. Prepared files need not exist yet.
+python experiments.py expand runs/my-study/spec.json
+
+# 3. Submit one worker: prepare data, train, evaluate, and aggregate in its allocation.
+python experiments.py submit runs/my-study/spec.json \
+  --runs-root runs/my-study/students --continuation none
+```
+
+`experiments/specs/paired.json` is an editable example, not a built-in experiment profile. Its JSON currently selects
+the team's clean/delta-2 HF teacher datasets, SmolLM2 models, 16 training / 4 validation / 8 evaluation questions,
+standard training plus DP epsilon 8, 3, 1, one seed, and one epoch. That expands to eight training configurations.
+Changing the datasets, training list, or seeds changes the count automatically. The small settings test the workflow;
+they do not establish scientific conclusions. Runtime and queue waiting are not guaranteed.
+
+Use another recipe, edit a copy, or pass repeatable `--set dotted.path=value` overrides to the **load** command. For
+example, this creates a different resolved study without changing the template:
+
+```bash
+HF_HUB_OFFLINE=0 python experiments.py load experiments/specs/paired.json \
+  --out runs/larger-study/spec.json \
+  --set preparation.train_size=1000 \
+  --set preparation.validation_size=100 \
+  --set preparation.evaluation_size=200 \
+  --set generation.n_prompts=200 \
+  --set training_defaults.epochs=3 \
+  --set 'seeds=[0,1,2]' \
+  --set 'training=[{"mode":"standard"},{"mode":"dp","epsilon":8},{"mode":"dp","epsilon":3},{"mode":"dp","epsilon":1},{"mode":"dp","epsilon":0.5}]' \
+  --set 'detection.budgets=[1000,5000,10000,50000]'
+```
+
+Override values accept JSON numbers, booleans, lists, and objects, or bare strings such as `random`. Paths traverse
+JSON objects; replace a whole list to change its entries. Override model references with `student.repo_id`,
+`student.revision`, `teacher.repo_id`, and `teacher.revision`. Raw HF source references are under
+`preparation.sources.clean.data`, `.clean.config`, `.watermarked.data`, and `.watermarked.config`: change both data
+and config references together, and declare matching dataset watermark parameters. Sources must contain matching
+question IDs. Insufficient eligible pairs cause a preparation error; the pipeline never invents examples or truncates
+teacher answers. Larger evidence budgets also require enough generated evidence and may be reported as unreached.
+
+`load --out` resolves explicit branches/tags such as `main` into full commit SHAs and saves an immutable resolved
+copy before downloading large files. A receipt beside that copy preserves pins if downloads are interrupted. Repeat
+the same command to finish downloads; use a new output path for changed settings. The source recipe is unchanged.
+Relative raw local inputs resolve beside the source recipe; relative preparation outputs resolve beside the resolved
+recipe. Absolute paths stay absolute. Existing fully pinned recipes can instead use
+`python experiments.py load <spec.json>` without `--out`; overrides require `--out`.
+
+The loader downloads dataset files and model caches (excluding ONNX exports), and reads small configuration metadata.
+It never parses answer JSONL, filters examples, loads a tokenizer, or instantiates a model. It refuses to run inside a
+Slurm allocation. HF repositories must be accessible to your account. The paired template's source metadata digests
+are filled by `load`; load it before expanding it. Other recipes with existing training files do not require a
+`preparation` stage.
+
+Inside the **allocated compute worker**, the reusable `paired_teacher_v1` preparation stage validates source digests,
+filters complete teacher answers, checks tokenizer/sequence compatibility, and creates matched, disjoint splits.
+`preparation.selection=random` uses seeded sampling by default; `shortest` explicitly selects short pairs and records
+that length bias. `preparation.filters` controls minimum/maximum answer tokens, EOS requirements, repetition, and list
+formatting. Split sizes and preparation seed are independent JSON settings. Teacher answers and question IDs are
+preserved. This preparation operation supports paired clean/watermarked inputs; it is not a general data-transformation
+language. Watermark implementations still use the repository's watermark interface.
+
+`teacher.revision=source` optionally requires a consistent teacher revision recorded in the source configurations.
+Missing original revisions cause an error with this choice. An explicit revision such as `main` selects a pinned model
+for tokenizer checks; it does not reconstruct missing original generation provenance. That limitation remains recorded.
+Capability remains `unconfigured` until a substantive scoring protocol is selected and implemented.
+
+Filtering, tokenization, full input validation, content hashing, training, generation, detection, and CSV aggregation run
+inside the allocation. Submission only checks package availability and cached file/shard presence. Preparation parameters,
+source pins, and code are frozen before submission. The worker atomically saves checksummed preparation outputs, reuses
+valid outputs on resume, and records actual input digests in `inputs.json`. Changed or corrupt outputs are refused.
+Training configurations and CSV aggregation retain preparation provenance.
+
+`--continuation none` uses a single allocation: if time runs out, inspect status and repeat submission after the old job
+exits. Automatic continuation requires the passed opt-in Cook proof described in Phase 4. No job is submitted by `load`
+or `expand`. No fully unattended Cook behavior is claimed before those cluster checks pass.
+
+Publication is opt-in: set `output_repo_prefix` in the recipe or add
+`--set output_repo_prefix=YOUR_HF_USERNAME/my-study` when first loading. Otherwise results remain local and the worker
+finishes with `compute_complete`. Requested uploads that fail remain `upload_pending`. Input HF datasets are never
+modified. The worker writes `summary.csv` beside its work list and prints its path. Monitor with:
+
+```bash
+python experiments.py status runs/my-study/spec.json \
+  --runs-root runs/my-study/students --slurm
+```
+
+The older experiment-specific `--profile` and source/size flags have been replaced by the recipe and generic `--set`
+interface. Older resolved preparation manifests using `paired_teacher_fast_v1` must be regenerated into a new output
+directory using the current recipe schema; existing frozen work is not silently rewritten.
 
 ## Phase 1: experiment recipes and pinned inputs
 
@@ -32,7 +139,7 @@ point to actual datasets built with `mix_data.py` and, for shared use, published
 
 Each recipe contains `student` and `teacher` model references, a `datasets` list with pinned input files and watermark
 metadata, a `training` list, `seeds`, and `generation` settings. `training_defaults`, `detection`, `validation`,
-`snapshot_epochs`, and `output_repo_prefix` are optional. Unknown fields are rejected to catch misspellings. Model,
+`snapshot_epochs`, `output_repo_prefix`, and an explicit `preparation` stage are optional. Unknown fields are rejected to catch misspellings. Model,
 prompt, decoding, and training defaults are resolved explicitly into each saved configuration.
 
 Replace every `REPLACE_*` repository/revision with the actual input location and a **full 40-character commit SHA**.
@@ -415,9 +522,9 @@ source ~/venvs/cs684/bin/activate
 python experiments.py submit experiments/specs/core.json --seed 0 --dry-run --check-caches
 ```
 
-Checks use local cache lookups and JSON/file validation, without loading model weights into a model on the login
-node. They check packages, complete pinned weight shards/tokenizer files, disjoint splits, watermark/source
-metadata, and local content digests. Actual submission also checks Slurm, persistent home paths, writability, and
+Login-node checks use local cache lookups and file/shard presence checks, without parsing datasets or loading
+tokenizers/model weights. The allocated worker checks disjoint splits, watermark/source metadata, and full input
+content digests. Actual submission also checks Slurm, persistent home paths, writability, and
 at least 1 GiB filesystem free space. Check your **home quota and expected checkpoint space** separately; filesystem
 free space does not measure your personal quota. Missing caches fail instead of downloading inside jobs.
 
@@ -461,8 +568,9 @@ squeue -u "$USER"
 ```
 
 After Slurm reports an accepted job ID, the worker lives on Cook and the laptop may be closed. With continuation
-`none`, it stops at the warning and needs an explicit resume. The submission freezes full plans, input digests,
-source hashes, and round-robin assignments in `runs/workers/<assignment-hash>/worklist.json`. Recipe edits never
+`none`, it stops at the warning and needs an explicit resume. Submission freezes full plans, pinned source/preparation
+identities, source-code hashes, and round-robin assignments in `runs/workers/<assignment-hash>/worklist.json`. The
+allocated worker freezes actual input digests in `inputs.json` after preparation/validation. Recipe edits never
 change that list. Manifests/status/logs/continuation receipts stay beside it; training recovery remains in each
 stable `runs/<run-id>/` directory. Do not edit a frozen list, overwrite active run directories, or change submitted
 source files while jobs are active. A deliberate changed configuration can use a new `--wave NAME` after prior
@@ -471,7 +579,7 @@ workers stop. Different recipes can share validated training artifacts; generati
 `pipeline.py` validates DONE/adapter/snapshot metadata, sealed answer collections, matching evaluation summaries,
 and content-matched private upload receipts. Valid completed stages are skipped. `status.json` records current
 operation, last error, and per-run `compute_complete`, `fully_complete`, `upload_pending`, or `failed` states;
-status commands also check terminal artifacts where locally available. An informational `checkpoint_info.json`
+brief status commands report the recorded worker state without revalidating corpora on the login node. An informational `checkpoint_info.json`
 tracks progress; only the real optimizer/accountant checkpoint is used to resume training.
 
 The worker preserves fp32, the Cook module/venv, `--exclude=cook033`, and allocator guidance. It refuses silent CPU
@@ -490,8 +598,9 @@ may have one **pending** successor while its predecessor
 exits; it never requests a concurrent second allocation. These checks do not cancel or alter unrelated jobs.
 
 HF uploads run in separate online processes after computation. Failures preserve all local artifacts and print
-pending upload commands; no GPU chain is kept alive solely to retry uploads. The resulting workflow state stays
-`upload_pending` until a valid private commit receipt exists. On the login node, retry the printed `upload.py`
+pending upload commands; no GPU chain is kept alive solely to retry uploads. When publication was requested, the
+workflow stays `upload_pending` until a valid private commit receipt exists; without requested publication it finishes
+as `compute_complete`. On the login node, retry the printed `upload.py`
 commands, or validate/retry completed uploads for the frozen list without running inference:
 
 ```bash
@@ -518,6 +627,7 @@ upload.py                shared: validated dataset/model artifact uploads, priva
 evaluate.py              saved base/snapshot/final evaluation and reusable evidence analyses
 aggregate.py             one CSV with seed summaries and missing/failed records
 pipeline.py              sequential artifact-based worker over a frozen work list
+prepare_data.py          login-node downloads and allocated offline paired-data preparation
 cluster/pipeline.sbatch  one node/GPU/task, module/venv setup, ten-minute warning
 cluster/smoke.py         explicit short Cook signal/resume/continuation/connectivity test
 teacher/generate.py      teacher: answers questions, optionally watermarked
@@ -734,7 +844,8 @@ jobs run with `HF_HUB_OFFLINE=1`, so nothing downloads inside a job):
 module load llm-r580-llamacpp/2026.10 && source ~/venvs/cs684/bin/activate
 hf download HuggingFaceTB/SmolLM2-1.7B-Instruct --exclude "onnx/*"   # 3.2 GB; the ONNX exports add 17 GB we don't use
 hf download HuggingFaceTB/SmolLM2-360M-Instruct                    # the student; generate.py checks its tokenizer
-python prep_eli5.py                                               # writes data/eli5/ (check the md5s above)
+# Prepare legacy ELI5 question files in a compute allocation after caching their source data.
+# The three-command HF workflow above already prepares its own questions inside the worker.
 ```
 
 **Hugging Face token** (for uploading, and for downloading private repos): create a token at

@@ -120,7 +120,7 @@ class AssignmentTests(unittest.TestCase):
             path = root / "recipe.json"
             path.write_text(json.dumps(pin(recipe)))
             args = ["submit", str(path), "--runs-root", str(root), "--seed", "0", "--continuation", "none"]
-            with patch.object(pipeline, "cached_inputs", return_value=[]), patch.object(experiments, "check_storage"), \
+            with patch.object(pipeline, "check_cache_presence"), patch.object(experiments, "check_storage"), \
                     patch.object(experiments, "PERSON_SUBMIT_LOCK", root / "person.lock"), \
                     patch.object(experiments.shutil, "which", return_value="/mock/slurm"), \
                     patch.object(experiments, "slurm_jobs", return_value=[]), \

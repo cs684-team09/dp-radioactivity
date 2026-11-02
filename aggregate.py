@@ -82,6 +82,7 @@ def collect_run(run):
                               "hf_repo": receipt.get("repo") if summary["evaluation_hash"] in receipt.get("evaluation_hashes", []) else None,
                               "hf_commit": receipt.get("commit_oid") if summary["evaluation_hash"] in receipt.get("evaluation_hashes", []) else None,
                               "data_source": json.dumps(cfg.get("sources", {}).get("training"), sort_keys=True),
+                              "preparation_provenance": json.dumps(cfg.get("preparation"), sort_keys=True),
                               "validation_source": json.dumps(utility["reference_source"], sort_keys=True),
                               "group_hash": canonical_hash(group),
                               "_collection_sha": summary["evaluation_input"]["selected_answers_sha256"]}

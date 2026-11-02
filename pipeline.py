@@ -85,6 +85,63 @@ def load_worklist(path, check_code=True):
     return work
 
 
+def preparations(work):
+    """Deduplicate shared preparation across training configurations and recipes."""
+    result = {}
+    for entry in work["entries"]:
+        for plan in entry["plans"]:
+            if plan.get("preparation"):
+                digest = canonical_hash(plan["preparation"])
+                if plan["training"].get("preparation_hash") != digest:
+                    raise ValueError("training identity differs from its preparation manifest")
+                result[digest] = plan["preparation"]
+    return result
+
+
+def check_cache_presence(entries, *, persistent=False):
+    """Login-safe metadata/stat checks. Full corpus validation belongs to the worker."""
+    missing = [p for p in ("torch", "transformers", "peft", "opacus", "scipy", "huggingface_hub", "tokenizers")
+               if importlib.util.find_spec(p) is None]
+    if missing:
+        raise ValueError(f"missing packages in current module/venv: {', '.join(missing)}")
+    refs, models = {}, {}
+    for entry in entries:
+        for plan in entry["plans"]:
+            for model in (plan["training"]["model"], plan["training"]["teacher"]):
+                models[canonical_hash(model)] = model
+            if plan.get("preparation"):
+                if persistent and not Path(plan["preparation"]["output_dir"]).resolve().is_relative_to(Path.home().resolve()):
+                    raise ValueError("prepared inputs must live in persistent home storage")
+                values = [source[k] for source in plan["preparation"]["sources"].values() for k in ("data", "config")]
+            else:
+                if not plan.get("validation"):
+                    raise ValueError("every plan needs a disjoint clean validation reference")
+                values = [plan["training"]["data"], sibling(plan["training"]["data"], "config.json"),
+                          plan["validation"], plan["generation"]["prompts"]]
+            for ref in values:
+                refs[canonical_hash(ref)] = ref
+    for ref in refs.values():
+        path = resolve_file(ref, offline=True)
+        if persistent and not path.resolve().is_relative_to(Path.home().resolve()):
+            raise ValueError(f"input cache must live in persistent home storage: {path}")
+    for model in models.values():
+        if Path(model["repo_id"]).is_dir():
+            folder = Path(model["repo_id"])
+        else:
+            from huggingface_hub import snapshot_download
+            folder = Path(snapshot_download(model["repo_id"], revision=model["revision"], local_files_only=True))
+        if persistent and not folder.resolve().is_relative_to(Path.home().resolve()):
+            raise ValueError(f"model cache must live in persistent home storage: {folder}")
+        if any(not (folder / n).is_file() for n in ("config.json", "tokenizer.json", "tokenizer_config.json")):
+            raise ValueError(f"missing cached model/tokenizer metadata: {model}")
+        weights = [folder / n for n in ("model.safetensors", "pytorch_model.bin") if (folder / n).is_file()]
+        for name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+            if (folder / name).is_file():
+                weights.extend(folder / n for n in set(read_json(folder / name)["weight_map"].values()))
+        if not weights or any(not p.is_file() for p in weights):
+            raise ValueError(f"missing cached model weights/shards: {model}")
+
+
 def cached_inputs(entries, *, check_packages=True, persistent=False):
     """Cache-only checks; never instantiate models or download on the login node."""
     if check_packages:
@@ -428,10 +485,10 @@ def run_pipeline(work, worklist, stop, *, retry_failed=False, uploads_only=False
                         raise ValueError("evaluation exited without the requested complete artifacts")
                 repos = {p["output_repo"] for p in entry["plans"] if p.get("output_repo")}
                 missing = [repo for repo in sorted(repos) if not upload_complete(run, repo)]
-                item["state"] = "fully_complete" if repos and not missing else "upload_pending"
+                item["state"] = "fully_complete" if repos and not missing else "upload_pending" if repos else "compute_complete"
                 item["pending_uploads"] = [shlex.join(["python", "upload.py", str(run), "--repo", repo]) for repo in missing]
                 if not repos:
-                    item["last_error"] = "output_repo_prefix is unconfigured; compute complete, publication pending"
+                    item.update(publication="not_requested", last_error=None)
         except Interrupted:
             state["state"] = "interrupted"
             save()
@@ -441,7 +498,8 @@ def run_pipeline(work, worklist, stop, *, retry_failed=False, uploads_only=False
             state["last_error"] = str(exc)
         save()
     values = [v["state"] for v in state["runs"].values()]
-    state.update(state="failed" if "failed" in values else "upload_pending" if "upload_pending" in values else "fully_complete",
+    state.update(state="failed" if "failed" in values else "upload_pending" if "upload_pending" in values
+                 else "compute_complete" if "compute_complete" in values else "fully_complete",
                  operation=None, current_run=None)
     save()
     return state
@@ -450,6 +508,8 @@ def run_pipeline(work, worklist, stop, *, retry_failed=False, uploads_only=False
 def progress_digest(work):
     """Detect a time-limit loop that makes no durable progress; no checkpoint unpickling."""
     progress = []
+    for description in preparations(work).values():
+        progress.append(read_json(Path(description["output_dir"]) / "PREPARED.json"))
     for entry in work["entries"]:
         run = Path(work["runs_root"]) / entry["run_id"]
         progress.append(read_json(run / "checkpoint_info.json"))
@@ -462,6 +522,40 @@ def progress_digest(work):
     for path in sorted((Path(work["runs_root"]) / "base-evaluations").glob("*/generations.jsonl")):
         progress.append((str(path), path.stat().st_size))
     return canonical_hash(progress)
+
+
+def prepare_worklist(work, worklist, stop, *, runner=run_child, local=False):
+    from prepare_data import verify_prepared
+    worker = Path(worklist).resolve().parent
+    for digest, description in preparations(work).items():
+        if verify_prepared(description):
+            continue
+        if stop.requested:
+            raise Interrupted()
+        state = read_json(worker / "status.json", {"runs": {}})
+        state.update(state="preparing", operation="prepare:" + digest[:12], current_run=None,
+                     job_id=os.environ.get("SLURM_JOB_ID"), last_error=None)
+        atomic_json(worker / "status.json", state)
+        command = [sys.executable, "prepare_data.py", "--manifest", str(manifest_path(worker, description))]
+        if local:
+            command.append("--local")
+        runner(command, stop, cwd=work["repo_root"])
+        if not verify_prepared(description):
+            raise ValueError("preparation exited without complete validated outputs")
+
+
+def validate_worker_inputs(work, worker, *, persistent=False):
+    inputs = cached_inputs(work["entries"], persistent=persistent)
+    expected = work.get("inputs")  # Preserve old work lists with submission-time fingerprints.
+    if expected is None:
+        path = Path(worker) / "inputs.json"
+        expected = read_json(path)
+        if expected is None:
+            atomic_json(path, inputs)
+            return inputs
+    if inputs != expected:
+        raise ValueError("cached inputs differ from the frozen content digests")
+    return inputs
 
 
 def main(argv=None):
@@ -486,13 +580,19 @@ def main(argv=None):
             import torch
             if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
                 raise ValueError("expected exactly one Slurm-visible CUDA GPU; refusing CPU fallback")
-        if not args.uploads_only:
-            inputs = cached_inputs(work["entries"], persistent=not args.local)
-            if inputs != work["inputs"]:
-                raise ValueError("cached inputs differ from the frozen content digests")
         before = progress_digest(work)
         try:
+            if not args.uploads_only:
+                prepare_worklist(work, args.work_list, stop, local=args.local)
+                validate_worker_inputs(work, worker, persistent=not args.local)
             state = run_pipeline(work, args.work_list, stop, retry_failed=args.retry_failed, uploads_only=args.uploads_only)
+            if not args.uploads_only:
+                summary = worker / "summary.csv"
+                command = [sys.executable, "aggregate.py"] + [str(Path(work["runs_root"]) / e["run_id"]) for e in work["entries"]]
+                run_child(command + ["--out", str(summary)], stop, cwd=work["repo_root"])
+                state["summary_path"] = str(summary)
+                atomic_json(worker / "status.json", state)
+                print(f"Worker results: {summary}", flush=True)
         except Interrupted:
             state = read_json(worker / "status.json", {})
             state["state"] = "interrupted"

@@ -522,6 +522,15 @@ def main(argv=None):
         teacher_ref = sibling(data_ref, args.data_config_filename)
         teacher_path = resolve_file(teacher_ref)
         teacher = json.loads(teacher_path.read_text())
+        preparation = (args.resolved_manifest or {}).get("preparation")
+        if preparation:
+            from prepare_data import verify_prepared
+            digest = canonical_hash(preparation)
+            if (args.resolved_manifest["training"].get("preparation_hash") != digest
+                    or teacher.get("preparation_hash") != digest or not verify_prepared(preparation)
+                    or train_path.resolve() not in {Path(preparation["output_dir"]) / name / "train.jsonl"
+                                                    for name in ("clean", "watermarked")}):
+                raise ValueError("training inputs differ from their completed preparation manifest")
         rows = read_jsonl(train_path, ANSWER_FIELDS)
         val_ref, eval_ref = reference(args.validation), reference(args.eval_prompts)
         val_rows, val_source = load_jsonl(val_ref, ("question_id", "question", "answer"))
@@ -574,6 +583,8 @@ def main(argv=None):
             scientific["local_model_files"] = {
                 str(p.relative_to(args.model)): file_metadata({"path": str(p)}, p)["sha256"]
                 for p in sorted(Path(args.model).rglob("*")) if p.is_file()}
+        if preparation:
+            scientific["preparation_hash"] = canonical_hash(preparation)
         execution_hash = canonical_hash(scientific)
         manifest = args.resolved_manifest
         if manifest:
@@ -595,6 +606,8 @@ def main(argv=None):
                    model_revision=scientific["model_revision"], data_revision=data_ref.get("revision"),
                    teacher={k: teacher.get(k) for k in ("model", "model_revision", "delta", "gamma", "key",
                                                        "vocab_size", "watermark", "git_commit", "mixture")})
+        if preparation:
+            cfg["preparation"] = preparation  # Preserve pinned raw HF provenance in published model configs.
         # Stable architecture and LoRA initialization are reconstructed before RNG restore.
         model = get_peft_model(model, LoraConfig(r=args.lora_r, lora_alpha=args.lora_alpha,
                                lora_dropout=args.lora_dropout, target_modules=args.lora_targets.split(","),
