@@ -7,13 +7,16 @@ A teacher run (teacher/generate.py) goes to a dataset repo; load the answers wit
 --partial uploads a run that is still generating (teacher/generate.sbatch does this at the end of every job).
 A student run (student/train.py, recognised by the teacher entry in its config.json) goes to a model repo:
 the adapter, evaluated snapshots, and completed collections listed in evaluation_index.json.
-It must be finished; rolling recovery checkpoints are never uploaded. Use --dry-run to inspect the allowlist. Load with
+In single-run mode, rolling recovery checkpoints are excluded. Use --dry-run to inspect the allowlist. Load with
 `PeftModel.from_pretrained(base_model, repo, subfolder="adapter")`.
+For one complete private experiment repo, use <runs-root> --experiment, optionally
+--work-list <frozen-worklist>. This includes recovery checkpoints and summary.csv.
 """
 import argparse
 import json
 import fcntl
 import hashlib
+import signal
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -228,13 +231,29 @@ def stopped_writers(run):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("run_dir")
+    p.add_argument("run_dir", help="training run, or the students/runs root with --experiment")
+    p.add_argument("--experiment", action="store_true", help="upload a complete frozen experiment to one private model repo, including recovery checkpoints")
+    p.add_argument("--work-list", help="frozen worklist.json; with --experiment, inferred only if exactly one exists")
     p.add_argument("--repo", required=True, help="e.g. cs684-team09/eli5-1.7b-kgw-delta2 (teacher run), "
                                                  "cs684-team09/student-d2-eps3 (student run)")
     p.add_argument("--public", action="store_true", help="make a new repo public (default: private)")
     p.add_argument("--partial", action="store_true", help="allow a run that isn't finished (no DONE marker)")
     p.add_argument("--dry-run", action="store_true", help="validate and list artifacts without network access")
     args = p.parse_args(argv)
+
+    if args.experiment:
+        if args.partial or args.public:
+            p.error("experiment archives must be complete and private")
+        from experiment_upload import upload_experiment
+        def terminate(signum, frame):
+            raise InterruptedError("experiment upload interrupted; retry the same command")
+        previous = signal.signal(signal.SIGTERM, terminate)
+        try:
+            return upload_experiment(args.run_dir, args.repo, worklist=args.work_list, dry_run=args.dry_run)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+    if args.work_list:
+        p.error("--work-list requires --experiment")
 
     run = Path(args.run_dir)
     with stopped_writers(run):

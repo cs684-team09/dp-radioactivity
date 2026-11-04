@@ -524,12 +524,12 @@ def main(argv=None):
         teacher = json.loads(teacher_path.read_text())
         preparation = (args.resolved_manifest or {}).get("preparation")
         if preparation:
-            from prepare_data import verify_prepared
+            from prepare_data import deferred_paths, verify_prepared
             digest = canonical_hash(preparation)
             if (args.resolved_manifest["training"].get("preparation_hash") != digest
                     or teacher.get("preparation_hash") != digest or not verify_prepared(preparation)
-                    or train_path.resolve() not in {Path(preparation["output_dir"]) / name / "train.jsonl"
-                                                    for name in ("clean", "watermarked")}):
+                    or str(train_path.resolve()) not in {p for p in deferred_paths(preparation)
+                                                         if Path(p).name == "train.jsonl"}):
                 raise ValueError("training inputs differ from their completed preparation manifest")
         rows = read_jsonl(train_path, ANSWER_FIELDS)
         val_ref, eval_ref = reference(args.validation), reference(args.eval_prompts)

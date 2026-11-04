@@ -2,11 +2,11 @@
   "name": "paired-teacher-study",
   "student": {
     "repo_id": "HuggingFaceTB/SmolLM2-360M-Instruct",
-    "revision": "main"
+    "revision": "a10cc1512eabd3dde888204e902eca88bddb4951"
   },
   "teacher": {
     "repo_id": "HuggingFaceTB/SmolLM2-1.7B-Instruct",
-    "revision": "main"
+    "revision": "31b70e2e869a7173562077fd711b654946d38674"
   },
   "datasets": [
     {
@@ -102,26 +102,28 @@
       "clean": {
         "data": {
           "repo_id": "cs684-team09/eli5-1.7b-kgw-delta0",
-          "revision": "main",
+          "revision": "38569b727f34e746f02d95df7e209d7a7f9b28cd",
           "filename": "generations.jsonl"
         },
         "config": {
           "repo_id": "cs684-team09/eli5-1.7b-kgw-delta0",
-          "revision": "main",
+          "revision": "38569b727f34e746f02d95df7e209d7a7f9b28cd",
           "filename": "config.json"
-        }
+        },
+        "config_sha256": "fdf7d392ab45dc0295872fdf87c6f79e46fd8dc9247231abdcf352816bc15b3e"
       },
       "watermarked": {
         "data": {
           "repo_id": "cs684-team09/eli5-1.7b-kgw-delta2",
-          "revision": "main",
+          "revision": "1194c536df6630576e88e7301a0bf2f952bd895d",
           "filename": "generations.jsonl"
         },
         "config": {
           "repo_id": "cs684-team09/eli5-1.7b-kgw-delta2",
-          "revision": "main",
+          "revision": "1194c536df6630576e88e7301a0bf2f952bd895d",
           "filename": "config.json"
-        }
+        },
+        "config_sha256": "586fc58fc4e06c6a81cc762bafca43fbdea349f985c2363338ef68a119ea543b"
       }
     },
     "output_dir": "prepared",
@@ -137,5 +139,6 @@
       "repetition": true,
       "list_formatting": true
     }
-  }
+  },
+  "output_repo": "cs684-team09/radioactivity-pilot"
 }

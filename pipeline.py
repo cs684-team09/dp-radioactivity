@@ -287,7 +287,7 @@ def evaluation_complete(run, plan, snapshot_epochs):
         _, val_source = load_jsonl(plan["validation"], ("question_id", "question", "answer"), offline=True)
         wanted = plan["generation"]["n_prompts"] or len(pool)
         if record["target"] not in {"base", "final"}:
-            wanted = min(wanted, 128)
+            wanted = min(wanted, plan["generation"].get("intermediate_prompts", 128))
         selected = sorted(rows, key=lambda r: r["prompt_index"])[:wanted]
         if (len(selected) != wanted or summary["evidence"]["n_answers"] != wanted
                 or analysis["selected_answers_sha256"] != canonical_hash(selected)
@@ -558,6 +558,27 @@ def validate_worker_inputs(work, worker, *, persistent=False):
     return inputs
 
 
+def publish_experiment(work, worklist, stop):
+    """Run after releasing the worker lock; the uploader acquires all writer locks.
+
+    Network failures never keep a GPU chain alive. The same explicit command can
+    be retried on the login node, including after an upload-time warning.
+    """
+    command = [sys.executable, "upload.py", work["runs_root"], "--experiment",
+               "--work-list", str(Path(worklist).resolve()), "--repo", work["experiment_repo"]]
+    try:
+        run_child(command, stop, cwd=work["repo_root"])
+        receipt = read_json(Path(worklist).parent / "experiment_upload_receipt.json", {})
+        if receipt.get("repo") != work["experiment_repo"] or not receipt.get("commit_oid"):
+            raise ValueError("experiment upload exited without its commit receipt")
+    except Exception as exc:
+        with locked(Path(worklist).parent / ".worker.lock"):
+            state = read_json(Path(worklist).parent / "status.json", {})
+            state.update(state="upload_pending", last_error=str(exc), pending_uploads=[shlex.join(command)])
+            atomic_json(Path(worklist).parent / "status.json", state)
+        print(f"Experiment upload pending. Retry without allocating a GPU: {shlex.join(command)}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-list", required=True)
@@ -609,6 +630,9 @@ def main(argv=None):
             continuation = arrange_continuation(work, args.work_list)
             print(f"continuation: {continuation}", flush=True)
             return 0 if continuation["state"] == "accepted" else 75
+    if work.get("experiment_repo") and state["state"] in {"compute_complete", "fully_complete", "upload_pending"}:
+        publish_experiment(work, args.work_list, stop)
+        state = read_json(worker / "status.json")
     return 1 if state["state"] == "failed" else 0
 
 

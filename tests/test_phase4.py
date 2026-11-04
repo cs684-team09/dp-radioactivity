@@ -26,8 +26,17 @@ import pipeline
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def core_spec():
+    spec = json.loads((ROOT / "tests/fixtures/specs/core.json").read_text())
+    spec["output_repo"] = None
+    return spec
+
+
 def core():
-    return experiments.expand_recipe(json.loads((ROOT / "experiments/specs/core.json").read_text()))
+    spec = core_spec()
+    # These worker tests exercise the retained, explicit per-run upload mode.
+    spec["output_repo_prefix"] = "fixture/student"
+    return experiments.expand_recipe(spec)
 
 
 def work(entries, root):
@@ -82,11 +91,14 @@ class AssignmentTests(unittest.TestCase):
     def test_dry_run_has_no_side_effects_and_one_allocation(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(subprocess, "check_output", side_effect=AssertionError("Slurm/network")):
             output = io.StringIO()
+            source = Path(directory) / "fixture.json"
+            pipeline.atomic_json(source, core_spec())
+            runs = Path(directory) / "runs"
             with redirect_stdout(output):
-                result = experiments.main(["submit", "experiments/specs/core.json", "--runs-root", directory,
+                result = experiments.main(["submit", str(source), "--runs-root", str(runs),
                                            "--shard-index", "1", "--num-shards", "4", "--dry-run"])
             self.assertEqual(len(result["entries"]), 6)
-            self.assertFalse(list(Path(directory).iterdir()))
+            self.assertFalse(runs.exists())
             command = output.getvalue()
             self.assertIn("--nodes=1 --gres=gpu:1 --ntasks=1", command)
             self.assertNotIn("--array", command)
@@ -96,7 +108,7 @@ class AssignmentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             spec = root / "spec.json"
-            spec.write_bytes((ROOT / "experiments/specs/core.json").read_bytes())
+            pipeline.atomic_json(spec, core_spec())
             value = experiments.make_worklist([spec], root, shard_index=1, num_shards=4)
             value["inputs"] = []
             value["worklist_hash"] = experiments.canonical_hash(value)
@@ -112,7 +124,7 @@ class AssignmentTests(unittest.TestCase):
     def test_submission_records_acceptance_prevents_duplicate_and_requires_proof(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            recipe = json.loads((ROOT / "experiments/specs/core.json").read_text())
+            recipe = core_spec()
             def pin(value):
                 if isinstance(value, dict):
                     return {k: "a" * 40 if k == "revision" else pin(v) for k, v in value.items()}

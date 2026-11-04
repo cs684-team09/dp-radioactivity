@@ -138,6 +138,16 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "same prompt"):
             evaluate.compatible_control(wrong, clean)
 
+    def test_recipe_controls_intermediate_question_count(self):
+        import evaluate
+        import pipeline
+        cfg = pipeline.read_json(self.run_dir / "config.json")
+        manifest = self.root / "evaluation-plan.json"
+        pipeline.atomic_json(manifest, {"training_hash": cfg["training_hash"],
+                                       "generation": {"intermediate_prompts": 2}})
+        summaries = evaluate.main(self.eval_args + ["--manifest", str(manifest)])
+        self.assertEqual([s["evidence"]["n_answers"] for s in summaries], [3, 2, 3])
+
     def test_corrupt_checkpoint_and_completion_refused(self):
         from student import generate
         with tempfile.TemporaryDirectory() as directory:
@@ -220,6 +230,114 @@ class PipelineTests(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaisesRegex(ValueError, "writer is active"):
                 upload.main([str(self.run_dir), "--repo", "team/test", "--dry-run"])
+
+    def test_complete_experiment_archive_checkpoints_layout_private_commit_and_retry(self):
+        import getpass
+        import aggregate
+        import evaluate
+        import experiment_upload as archive
+        import pipeline
+        import upload
+        cfg = json.loads((self.run_dir / "config.json").read_text())
+        summaries = evaluate.main(self.eval_args + ["--order-seeds", "0", "1", "2", "3", "4"])
+        final = summaries[-1]
+        gen_cfg = json.loads((Path(final["generation_dir"]) / "config.json").read_text())
+        detector = final["evaluation_input"]["detector"]
+        plan = {"training": cfg["scientific_config"],
+                "generation": {**gen_cfg["generation_input"]["sampling"], "n_prompts": 3,
+                               "prompts": gen_cfg["generation_input"]["prompts_source"]["reference"]},
+                "validation": final["utility"]["reference_source"]["reference"],
+                "detection": {**{k: detector[k] for k in ("watermark", "budgets", "wrong_keys", "min_tokens", "min_answer_tokens")},
+                              "z_threshold": detector["threshold"]}}
+        for key in ("training", "generation", "detection"):
+            plan[key + "_hash"] = canonical_hash(plan[key])
+        self.assertEqual(plan["training_hash"], cfg["training_hash"])
+        assignment = "f" * 64
+        entry = {"run_id": self.run_dir.name, "training_hash": cfg["training_hash"],
+                 "snapshot_epochs": [.5], "plans": [plan]}
+        work = {"assignment_hash": assignment, "owner": getpass.getuser(), "runs_root": str(self.root),
+                "repo_root": str(Path(__file__).resolve().parents[1]), "code_files": {}, "entries": [entry],
+                "num_shards": 1, "shard_index": 0}
+        work["worklist_hash"] = canonical_hash(work)
+        worker = self.root / "workers" / assignment
+        path = worker / "worklist.json"
+        pipeline.atomic_json(path, work)
+        pipeline.atomic_json(worker / "status.json", {"state": "compute_complete", "runs": {
+            cfg["training_hash"]: {"run_id": self.run_dir.name, "state": "compute_complete"}}})
+        aggregate.main([str(self.run_dir), "--out", str(worker / "summary.csv")])
+        (worker / "slurm-123.out").write_text("finished compute\n")
+        (worker / "secret.env").write_text("must not publish")
+        (self.run_dir / "secret.env").write_text("must not publish")
+        (self.run_dir / "unfinished.pt.tmp").write_text("must not publish")
+        with archive.experiment_snapshot(self.root.resolve(), path.resolve(), work, "fixture/study") as (files, fingerprint):
+            self.assertIn("trained/ckpt.pt", files)
+            self.assertIn("trained/ckpt_prev.pt", files)
+            self.assertEqual(files["trained/ckpt.pt"].read_bytes(), (self.run_dir / "ckpt.pt").read_bytes())
+            self.assertIn("trained/snapshots/epoch-0.5/adapter_model.safetensors", files)
+            self.assertIn("summary.csv", files)
+            self.assertIn(f"workers/{assignment}/slurm-123.out", files)
+            self.assertTrue(any(name.startswith("base-evaluations/") for name in files))
+            self.assertFalse(any("secret" in name or name.endswith(".tmp") or ".lock" in name for name in files))
+            index = json.loads(files["trained/evaluation_index.json"].read_text())
+            for record in index["evaluations"]:
+                for key in ("generation_dir", "summary_path"):
+                    self.assertFalse(Path(record[key]).is_absolute())
+                    target = files["trained/config.json"].parent / record[key]
+                    self.assertTrue(target.exists(), target)
+            manifest = json.loads(files["experiment_manifest.json"].read_text())
+            for name, digest in manifest["files"].items():
+                self.assertEqual(archive.sha256(files[name]), digest)
+        with patch.object(archive, "HfApi", side_effect=AssertionError("dry run must not use network")):
+            result = upload.main([str(self.root), "--experiment", "--repo", "fixture/study", "--dry-run"])
+            self.assertIn("trained/ckpt.pt", result)
+        import os
+        import signal
+        previous = signal.getsignal(signal.SIGTERM)
+        with patch.object(archive, "HfApi", side_effect=lambda: os.kill(os.getpid(), signal.SIGTERM)):
+            with self.assertRaises(InterruptedError):
+                upload.main([str(self.root), "--experiment", "--repo", "fixture/study"])
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+        self.assertFalse(list(worker.glob(".experiment-upload-*")))
+        with patch.object(archive, "HfApi") as factory:
+            api = factory.return_value
+            api.repo_info.return_value = SimpleNamespace(private=True, sha="before")
+            api.list_repo_files.return_value = [".gitattributes"]
+            api.create_commit.return_value = SimpleNamespace(oid="after", commit_url="https://example.test/commit")
+            def assert_disk_files(*args, **kwargs):
+                self.assertTrue(all(isinstance(op.path_or_fileobj, str) and Path(op.path_or_fileobj).is_file()
+                                    for op in kwargs["operations"]))
+                return SimpleNamespace(oid="after", commit_url="https://example.test/commit")
+            api.create_commit.side_effect = assert_disk_files
+            receipt = upload.main([str(self.root), "--experiment", "--repo", "fixture/study"])
+            self.assertEqual(receipt["commit_oid"], "after")
+            self.assertTrue(api.create_repo.call_args.kwargs["private"])
+            self.assertEqual(pipeline.read_json(worker / "status.json")["state"], "fully_complete")
+            api.repo_info.return_value.sha = "after"
+            remote_same = self.root / "same-manifest.json"
+            pipeline.atomic_json(remote_same, manifest)
+            api.list_repo_files.return_value = ["experiment_manifest.json"]
+            with patch.object(archive, "hf_hub_download", return_value=str(remote_same)):
+                upload.main([str(self.root), "--experiment", "--repo", "fixture/study"])
+            self.assertEqual(api.create_commit.call_count, 1)
+            api.repo_info.return_value.private = False
+            with self.assertRaisesRegex(ValueError, "private"):
+                upload.main([str(self.root), "--experiment", "--repo", "fixture/study"])
+            api.repo_info.return_value.private = True
+            api.list_repo_files.return_value = ["README.md"]
+            with self.assertRaisesRegex(ValueError, "not an empty"):
+                upload.main([str(self.root), "--experiment", "--repo", "fixture/study"])
+            remote = self.root / "other-manifest.json"
+            pipeline.atomic_json(remote, {"assignment_hash": "other"})
+            api.list_repo_files.return_value = ["experiment_manifest.json"]
+            with patch.object(archive, "hf_hub_download", return_value=str(remote)):
+                with self.assertRaisesRegex(ValueError, "different experiment"):
+                    upload.main([str(self.root), "--experiment", "--repo", "fixture/study"])
+        with pipeline.locked(worker / ".worker.lock"):
+            with self.assertRaisesRegex(ValueError, "writer"):
+                upload.main([str(self.root), "--experiment", "--repo", "fixture/study", "--dry-run"])
+        pipeline.atomic_json(worker / "status.json", {"state": "failed"})
+        with self.assertRaisesRegex(ValueError, "not complete"):
+            upload.main([str(self.root), "--experiment", "--repo", "fixture/study", "--dry-run"])
 
 
 class SeedAggregationTests(unittest.TestCase):

@@ -213,7 +213,7 @@ def parse_args(argv=None):
         cfg = json.loads((Path(known.train_run) / "config.json").read_text())
         if plan["training_hash"] != cfg["training_hash"]:
             p.error("manifest describes a different trained model")
-        values = {k: v for k, v in plan["generation"].items() if k in GEN_DEFAULTS or k == "prompts"}
+        values = {k: v for k, v in plan["generation"].items() if k in GEN_DEFAULTS or k in {"prompts", "intermediate_prompts"}}
         values["validation"] = plan.get("validation")
         values.update({"z_threshold" if k == "z_threshold" else k: v for k, v in plan.get("detection", {}).items()
                        if k in {"budgets", "wrong_keys", "min_tokens", "min_answer_tokens", "z_threshold"}})

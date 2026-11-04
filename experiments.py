@@ -88,7 +88,7 @@ def content_digest(ref, deferred=()):
 def expand_recipe(spec, *, base_dir=".", ready=False):
     """No network calls. ready=True rejects every unresolved HF revision."""
     fields(spec, {"name", "student", "teacher", "datasets", "training_defaults", "training",
-                  "seeds", "generation", "detection", "validation", "snapshot_epochs", "output_repo_prefix", "preparation"},
+                  "seeds", "generation", "detection", "validation", "snapshot_epochs", "output_repo_prefix", "output_repo", "preparation"},
            "recipe", ("name", "student", "teacher", "datasets", "training", "seeds", "generation"))
     if not isinstance(spec["name"], str) or not re.fullmatch(r"[A-Za-z0-9_-]+", spec["name"]):
         raise ValueError("name must contain only letters, digits, underscores, and hyphens")
@@ -167,7 +167,7 @@ def expand_recipe(spec, *, base_dir=".", ready=False):
         elif "matched_epsilon" in setting:
             raise ValueError("matched_epsilon is for mechanism ablations only")
 
-    fields(spec["generation"], {*GEN_DEFAULTS, "prompts"}, "generation", ("prompts",))
+    fields(spec["generation"], {*GEN_DEFAULTS, "prompts", "intermediate_prompts"}, "generation", ("prompts",))
     gen = {**GEN_DEFAULTS, **spec["generation"]}
     gen["prompts"] = data_ref(gen["prompts"], base, ready, deferred)
     gen["prompts_sha256"] = content_digest(gen["prompts"], deferred)
@@ -179,6 +179,8 @@ def expand_recipe(spec, *, base_dir=".", ready=False):
         number(gen["n_prompts"], "n_prompts", integer=True, strict=True)
         if preparation and gen["n_prompts"] > preparation["evaluation_size"]:
             raise ValueError("generation n_prompts exceeds preparation evaluation_size")
+    if "intermediate_prompts" in gen:
+        number(gen["intermediate_prompts"], "intermediate_prompts", integer=True, strict=True)
     for key in ("temperature", "top_p"):
         gen[key] = float(gen[key])
     fields(spec.get("detection", {}), DETECT_DEFAULTS, "detection")
@@ -202,6 +204,12 @@ def expand_recipe(spec, *, base_dir=".", ready=False):
         number(milestone, "snapshot epoch", strict=True, maximum=defaults["epochs"])
     validation = data_ref(spec["validation"], base, ready, deferred) if spec.get("validation") else None
     output_prefix = spec.get("output_repo_prefix")
+    output_repo = spec.get("output_repo")
+    if output_repo is not None and (not isinstance(output_repo, str)
+                                    or not re.fullmatch(r"[\w.-]+/[\w.-]+", output_repo)):
+        raise ValueError("output_repo must be namespace/repository")
+    if output_prefix and output_repo:
+        raise ValueError("choose output_repo for one experiment repository OR output_repo_prefix for per-run repositories")
     if output_prefix is not None and (not isinstance(output_prefix, str)
                                       or not re.fullmatch(r"[\w.-]+/[\w.-]+", output_prefix)):
         raise ValueError("output_repo_prefix must be namespace/repo-prefix")
@@ -237,6 +245,7 @@ def expand_recipe(spec, *, base_dir=".", ready=False):
                      "detection_hash": dh, "detection": det,
                      "validation": validation, "snapshot_epochs": snapshots,
                      "output_repo": f"{output_prefix}-{run_id}" if output_prefix else None,
+                     **({"experiment_repo": output_repo} if output_repo else {}),
                      **({"preparation": preparation} if preparation else {})})
     return sorted(runs, key=lambda r: r["label"])
 
@@ -311,12 +320,22 @@ def make_worklist(specs, runs_root, *, shard_index=0, num_shards=1, seed=None, r
     entries = assigned_entries(plans, shard_index, num_shards)
     if not entries:
         raise ValueError("this shard has no assigned runs")
+    experiment_repos = {p.get("experiment_repo") for p in plans}
+    if any(experiment_repos):
+        if len(experiment_repos) != 1:
+            raise ValueError("all submitted plans must use the same experiment output_repo")
+        if num_shards != 1 or seed is not None or run_id is not None:
+            raise ValueError("experiment output_repo requires the complete unsharded recipe; omit seed/run-id/sharding filters")
+        if any(p.get("output_repo") for p in plans):
+            raise ValueError("experiment and per-run publication cannot be combined")
     if not re.fullmatch(r"[\w.-]+", wave):
         raise ValueError("wave must be a simple label")
     work = {"schema_version": 1, "repo_root": str(ROOT), "runs_root": str(Path(runs_root).resolve()),
             "sources": sorted({str(Path(s).resolve()) for s in specs}), "shard_index": shard_index,
             "num_shards": num_shards, "entries": entries, "continuation": continuation, "wave": wave,
             "code_files": code_files(), "owner": getpass.getuser()}
+    if any(experiment_repos):
+        work["experiment_repo"] = next(iter(experiment_repos))
     work["assignment_hash"] = canonical_hash(work)
     return work
 
@@ -438,6 +457,10 @@ def status_work(args):
                 print(f"    {item['last_error']}")
             for command in item.get("pending_uploads", []):
                 print(f"    pending: {command}")
+        for command in state.get("pending_uploads", []):
+            print(f"  experiment upload pending: {command}")
+        if state.get("experiment_upload"):
+            print(f"  experiment HF commit: {state['experiment_upload'].get('commit_url')}")
         found.append(state)
     if not found:
         print("No frozen workers found for these recipe paths.")

@@ -55,6 +55,7 @@ distillation, and watermark radioactivity. The direction may drift from the prop
 
 ## Workflow
 - Code: edit locally → git push → `git pull` on Cook → `sbatch`. Log the git commit in every job.
-- Results/logs back to the laptop with `rsync` (exclude checkpoints/weights). Checkpoints stay on Cook.
+- Results/logs back to the laptop with `rsync` (exclude checkpoints/weights). Recovery checkpoints stay on Cook
+  unless explicitly publishing a completed private HF experiment archive with `upload.py --experiment`.
 - Team results go in a shared folder on Cook (path TBD).
 - Never commit checkpoints, model weights, datasets, or secrets.

@@ -75,8 +75,8 @@ recipe. Absolute paths stay absolute. Existing fully pinned recipes can instead 
 
 The loader downloads dataset files and model caches (excluding ONNX exports), and reads small configuration metadata.
 It never parses answer JSONL, filters examples, loads a tokenizer, or instantiates a model. It refuses to run inside a
-Slurm allocation. HF repositories must be accessible to your account. The paired template's source metadata digests
-are filled by `load`; load it before expanding it. Other recipes with existing training files do not require a
+Slurm allocation. HF repositories must be accessible to your account. The team templates already include the supplied
+source metadata digests. Use `load` before submission to cache inputs and save resolved provenance. Custom recipes with existing training files do not require a
 `preparation` stage.
 
 Inside the **allocated compute worker**, the reusable `paired_teacher_v1` preparation stage validates source digests,
@@ -102,9 +102,10 @@ Training configurations and CSV aggregation retain preparation provenance.
 exits. Automatic continuation requires the passed opt-in Cook proof described in Phase 4. No job is submitted by `load`
 or `expand`. No fully unattended Cook behavior is claimed before those cluster checks pass.
 
-Publication is opt-in: set `output_repo_prefix` in the recipe or add
-`--set output_repo_prefix=YOUR_HF_USERNAME/my-study` when first loading. Otherwise results remain local and the worker
-finishes with `compute_complete`. Requested uploads that fail remain `upload_pending`. Input HF datasets are never
+Publication is opt-in: set `output_repo` in the recipe or add
+`--set output_repo=YOUR_HF_USERNAME/my-study` when first loading. This uploads the completed experiment to one
+private model repo, including recovery checkpoints and the combined CSV. Setting both output fields to `null` keeps results local and the worker
+finishes with `compute_complete`. The legacy `output_repo_prefix` selects separate per-run repositories; do not set both. Requested uploads that fail remain `upload_pending`. Input HF datasets are never
 modified. The worker writes `summary.csv` beside its work list and prints its path. Monitor with:
 
 ```bash
@@ -115,6 +116,181 @@ python experiments.py status runs/my-study/spec.json \
 The older experiment-specific `--profile` and source/size flags have been replaced by the recipe and generic `--set`
 interface. Older resolved preparation manifests using `paired_teacher_fast_v1` must be regenerated into a new output
 directory using the current recipe schema; existing frozen work is not silently rewritten.
+
+## Configured team studies
+
+All four recipes contain the actual pinned model/source revisions supplied from the completed Cook pilot.
+The inputs are raw `generations.jsonl` and `config.json` in the team's delta0 and delta2 repositories;
+no nonexistent HF training/validation/mixture repositories are referenced.
+
+The pilot found **10,642 eligible matched pairs** out of 20,000 answers per source under the existing filters.
+The full-study starting split is **8,000 training / 1,000 clean validation / 1,000 evaluation questions**, leaving
+642 eligible pairs unused. This is a feasible starting protocol, not a measured optimal training size or runtime.
+Core has 24 configurations, mechanisms has 12, and mixtures has 24; paired retains its small 16/4/8 pilot.
+
+The full studies share a recipe-declared preparation stage. Their `output_dir: "../shared-data"` means that resolved
+recipes stored in sibling directories share one prepared dataset. For example:
+
+```text
+runs/full-study/
+  core/spec.json
+  mechanisms/spec.json
+  mixtures/spec.json
+  shared-data/
+    PREPARED.json
+    data_manifest.json
+    clean/train.jsonl
+    watermarked/train.jsonl
+    validation.jsonl
+    evaluation.jsonl
+    mixtures/wm-0pct/
+    mixtures/wm-25pct/
+    mixtures/wm-50pct/
+    mixtures/wm-100pct/
+  students/
+```
+
+The first allocated worker filters/tokenizes paired sources and atomically prepares these datasets. The three
+full-study recipes use identical split seed, filters, pins, sizes, and declared source watermarks, so subsequent
+workers validate and reuse the preparation. Core and mechanisms reuse matching trained models when submitted
+with the same `--runs-root`. Standard and DP-epsilon-3 endpoints overlap for three seeds, so those six configurations
+need not be retrained after core completes. Each experiment archive includes its assigned configurations, even
+when artifacts were reused.
+
+Mixtures use exactly the same 8,000 training question IDs and preserve dataset size. Watermarked example counts
+are 0 / 2,000 / 4,000 / 8,000, selected with deterministic nested prefixes. `mix_data.py` builds mixtures inside
+preparation; manifests retain actual counts, source digests, exclusions, and row provenance. No separate HF input
+publication or manual mixture-building command is needed for these recipes. Custom preparation can set
+`mixture_fractions` and explicit `watermarks` for both sources; a study may train on a subset of prepared datasets.
+A changed shared configuration is refused rather than overwriting data. Put a changed study under a new common
+parent directory.
+
+Full studies retain three epochs, seeds `[0,1,2]`, the declared epsilon/ablation settings, epoch-1/epoch-2 snapshots,
+training microbatch 1, and generation batch 2. They use up to 512 generated tokens on each of 1,000 evaluation
+questions. `generation.intermediate_prompts: 1000` evaluates all 1,000 at intermediate checkpoints too; custom
+recipes omitting that setting retain the evaluator's 128-question cap. Evidence budgets are 1K/5K/10K/50K unique
+eligible events; available evidence is measured, never guaranteed by question counts alone. Capability scoring
+remains unconfigured, and explicit empirical control-collection attachment remains a separate evaluation choice.
+Diagnostics and reference loss do not substitute for substantive capability.
+
+Load/preview/run core from the login node after updating code and passing a new Cook smoke test:
+
+```bash
+HF_HUB_OFFLINE=0 python experiments.py load experiments/specs/core.json \
+  --out runs/full-study/core/spec.json
+python experiments.py expand runs/full-study/core/spec.json
+python experiments.py submit runs/full-study/core/spec.json \
+  --runs-root runs/full-study/students \
+  --cook-proof runs/cook-smoke-configured/cook-proof.json
+```
+
+The proof above must come from a successfully completed opt-in test of this code:
+`python -m cluster.smoke submit --directory runs/cook-smoke-configured --continuation requeue`.
+Wait for a `passed` proof before submission. After core finishes, repeat load/expand/submit for mechanisms and then
+mixtures, using `runs/full-study/mechanisms/spec.json` and `runs/full-study/mixtures/spec.json`, respectively,
+with the same runs root. Do not submit workers concurrently for one person. Outputs target private
+`cs684-team09/radioactivity-core`, `radioactivity-mechanisms`, and `radioactivity-mixtures` repositories. Select a
+new output repository for a new assignment if one already contains a different frozen experiment.
+
+Repository IDs, filenames, commit SHAs, seeds and hyperparameters can be versioned. They do not grant access to
+private data (though public recipes disclose repository names). Tokens, passwords and SSH keys never belong in
+recipes. Pin provenance identifies selected tokenizer/model versions; missing original teacher-generation
+revision metadata is not reconstructed by choosing those pins. Real full-study runtime, GPU memory, result
+quality, and HF write permission still need verification on Cook; local tests use tiny fixtures and mocked uploads.
+
+## One HF repository for a complete experiment
+
+Set the exact destination with `output_repo` (not a prefix). The team recipes target private repositories under
+`cs684-team09`: `radioactivity-core`, `radioactivity-mechanisms`, `radioactivity-mixtures`, and
+`radioactivity-pilot` (paired recipe). A write-enabled team account is required. Override the destination for a new
+frozen assignment; do not reuse a repository already holding a different assignment. For a new experiment:
+
+```bash
+HF_HUB_OFFLINE=0 python experiments.py load experiments/specs/paired.json \
+  --out runs/my-next-study/spec.json \
+  --set output_repo=YOUR_HF_USERNAME/my-next-study
+python experiments.py expand runs/my-next-study/spec.json
+python experiments.py submit runs/my-next-study/spec.json \
+  --runs-root runs/my-next-study/students \
+  --cook-proof runs/cook-smoke-requeue/cook-proof.json
+```
+
+This mode requires the complete, unsharded recipe: omit `--seed`, `--run-id`, and sharding flags. The worker trains
+sequentially, evaluates every requested target, aggregates `summary.csv`, then starts a separate online uploader.
+No per-configuration repositories are created. Use a new HF repository for each frozen experiment assignment.
+The legacy per-run upload mode remains available through `output_repo_prefix` and supports the existing sharding workflow.
+
+The private model repository has this layout (its root corresponds to your local `students/` directory):
+
+```text
+YOUR_HF_USERNAME/my-next-study/
+  README.md
+  experiment_manifest.json          assignment identity and SHA256 file manifest
+  summary.csv                       combined results
+  <run-id>/
+    README.md
+    config.json
+    DONE
+    ckpt.pt                         latest recovery checkpoint, if present
+    ckpt_prev.pt                    previous recovery checkpoint, if present
+    checkpoint_info.json
+    training_metrics.jsonl
+    adapter/                        final LoRA adapter
+    snapshots/epoch-1/              requested and evaluated snapshots
+    snapshots/epoch-2/
+    evaluation_index.json           portable relative collection/summary pointers
+    evaluations/                    complete trained-student collections and analyses
+  base-evaluations/                  shared base collections and analyses, stored once
+  workers/<assignment-hash>/
+    worklist.json
+    status.json                     normalized compute-completion snapshot
+    inputs.json
+    submission.json
+    continuations.json
+    manifests/
+    slurm-<job-id>.out
+    summary.csv
+```
+
+Only existing allowed artifacts are included; empty/unrequested snapshot directories are not invented. Lock files,
+temporary files, unrelated run directories, arbitrary extra files, and upload receipts are excluded. Model/tokenizer
+caches and prepared source datasets are not copied; pinned references remain in configurations and frozen plans.
+Recovery checkpoints contain adapter, optimizer, scheduler, RNG, data-position and DP-accountant state, not a full
+base-model copy. Resuming from an archive also requires the matching code and input caches. Load a final adapter
+using its pinned base model and `subfolder="<run-id>/adapter"`. Evaluation indexes are portable; recorded absolute
+source paths in provenance/configurations remain historical references.
+
+The uploader requires complete training, every requested evaluation protocol, a worker completion record, and a CSV
+without missing/failed records. `insufficient_evidence` is a valid measurement and does not by itself block publication.
+It locks all writers and creates a temporary disk snapshot before publishing a single commit. Allow extra disk space
+for that snapshot. Large recovery files are streamed/copied as files rather than accumulated in Python memory.
+The manifest makes file-integrity verification possible without unpickling checkpoints. Live Slurm logs are captured
+at upload time; final upload/shutdown log lines remain on Cook.
+
+For your **already completed experiment**, no retraining or recipe change is needed. Run on the Cook login node:
+
+```bash
+# Validate and list files without any HF request.
+python upload.py runs/my-study/students --experiment \
+  --repo YOUR_HF_USERNAME/my-study --dry-run
+
+# Publish one private experiment repo, including both available recovery checkpoints.
+HF_HUB_OFFLINE=0 python upload.py runs/my-study/students --experiment \
+  --repo YOUR_HF_USERNAME/my-study
+```
+
+If more than one work list exists, explicitly add
+`--work-list runs/my-study/students/workers/<assignment-hash>/worklist.json` to select the complete assignment.
+Completed old work lists can be archived after updating code; their hashes, owner, and scientific identities are still
+validated. Frozen work lists are never rewritten. The new publication feature changes code fingerprints, so a **new
+Cook smoke proof is required before submitting future jobs**; do not replace source files while old jobs are active.
+
+Successful publication stores `workers/<assignment-hash>/experiment_upload_receipt.json` locally with the HF commit
+and marks the worker `fully_complete`. Repeating an unchanged upload checks the remote head and skips an unnecessary
+commit. Public destinations and destinations belonging to a different assignment are refused. With automatic publication,
+a network failure or upload-time warning leaves `upload_pending` with the exact retry command; retry on the login node
+without training or another GPU allocation. This feature has local/mocked HF coverage; a real Cook upload still needs
+verification with your write-enabled account.
 
 ## Phase 1: experiment recipes and pinned inputs
 
@@ -134,18 +310,17 @@ python experiments.py expand experiments/specs/mixtures.json
 
 The example core recipe expands to **24** runs: two datasets × four training settings × three seeds. Counts are
 computed from the lists: adding a fourth DP epsilon alongside standard training gives **30** runs. Select a single
-configuration with `--run-id <printed-id>`. Mechanism modes are implemented in Phase 2. Mixture recipe inputs must
-point to actual datasets built with `mix_data.py` and, for shared use, published at pinned HF revisions.
+configuration with `--run-id <printed-id>` when previewing. Configured mechanism and mixture recipes prepare inputs
+from the same pinned raw sources as core. The standalone `mix_data.py` CLI remains available for custom datasets.
 
 Each recipe contains `student` and `teacher` model references, a `datasets` list with pinned input files and watermark
 metadata, a `training` list, `seeds`, and `generation` settings. `training_defaults`, `detection`, `validation`,
-`snapshot_epochs`, `output_repo_prefix`, and an explicit `preparation` stage are optional. Unknown fields are rejected to catch misspellings. Model,
+`snapshot_epochs`, `output_repo`, `output_repo_prefix`, and an explicit `preparation` stage are optional. Unknown fields are rejected to catch misspellings. Model,
 prompt, decoding, and training defaults are resolved explicitly into each saved configuration.
 
-Replace every `REPLACE_*` repository/revision with the actual input location and a **full 40-character commit SHA**.
-Existing teacher dataset repository names in the examples come from this project's workflow; their exact revisions
-must be supplied. Question, clean-validation, and mixed-data repositories still need to be identified/prepared.
-Preview permits visibly unresolved revisions; validating or saving refuses them:
+The team recipes contain real model/source commit SHAs and declare future prepared inputs. Custom templates can
+preview visibly unresolved `REPLACE_*` revisions, but validation and saving refuse them. Use explicit pins or let
+`load --out` resolve an explicitly selected branch/tag. Validation examples:
 
 ```bash
 python experiments.py expand experiments/specs/core.json --validate-inputs
@@ -289,7 +464,8 @@ otherwise reference answer text is tokenized. Training always uses the teacher's
 `--eval-prompts` is read only to check split separation; this phase does not generate evaluation answers.
 
 Training, validation, and evaluation must be disjoint by ID and normalized question text. The current `prep_eli5.py`
-does not supply clean validation answers: prepare/pin those separately. Validation is answer-token-weighted NLL,
+does not supply clean validation answers; paired preparation creates them from held-out clean teacher answers.
+Direct CLIs can instead use independently prepared references. Validation is answer-token-weighted NLL,
 excluding prompt and padding loss and including the EOS target for complete answers. Long examples cause an error
 instead of target truncation. Validation runs under no-grad/eval mode and restores Python, NumPy, CPU/CUDA RNG and
 training mode. Validation must be public or otherwise outside the claimed training privacy scope; no early stopping
@@ -480,8 +656,8 @@ and HF commit references when that evaluation appears in an upload receipt. Miss
 
 Uploads freeze writers with existing advisory locks, validate completed adapter/answer/summary artifacts, and use
 an explicit allowlist: final adapter, evaluated snapshots, referenced complete generations and summaries, configs,
-evaluation index, training metrics, and a model card. Rolling optimizer/accountant checkpoints, lock files, temporary
-files, and incomplete collections are excluded or rejected. Shared base artifacts are copied under a portable
+evaluation index, training metrics, and a model card. In single-run mode, rolling optimizer/accountant checkpoints, lock files, temporary
+files, and incomplete collections are excluded or rejected. Complete-experiment mode below explicitly includes recovery checkpoints. Shared base artifacts are copied under a portable
 published index. Uploads default private and refuse an existing public destination without explicit `--public`.
 `upload_receipt.json` records the commit and content fingerprint; unchanged uploads are skipped if the remote head
 still matches. Legacy teacher `--partial` uploads remain supported and are labeled partial. Legacy student generation
@@ -498,16 +674,18 @@ sequentially. Four teammates therefore run up to four students concurrently. No 
 Other manually submitted jobs still count toward your cluster allowance; inspect `squeue -u "$USER"` first.
 
 ```bash
-# Local preview: no jobs, network, or output directories; unresolved example pins are visibly allowed here only.
-python experiments.py submit experiments/specs/core.json --shard-index 1 --num-shards 4 --dry-run
-# Select seed/run before balanced assignment, or combine recipes and deduplicate shared training endpoints.
-python experiments.py submit experiments/specs/core.json --seed 0 --dry-run
-python experiments.py submit experiments/specs/core.json experiments/specs/mechanisms.json --dry-run
+# The default one-experiment-repo mode uses a complete unsharded recipe.
+python experiments.py submit runs/full-study/core/spec.json --runs-root runs/full-study/students --dry-run
+# Legacy sharding/filtering requires selecting per-run publication in a separate resolved recipe.
+HF_HUB_OFFLINE=0 python experiments.py load experiments/specs/core.json \
+  --out runs/sharded-study/core/spec.json \
+  --set output_repo=null --set output_repo_prefix=cs684-team09/student-sharded
+python experiments.py submit runs/sharded-study/core/spec.json --runs-root runs/sharded-study/students \
+  --shard-index 1 --num-shards 4 --dry-run
 ```
 
-Before actual submission, supply **real full HF SHAs** for student/teacher/data/questions/validation, verify all
-datasets and control definitions, and choose pilot batch/microbatch sizes that fit the GPU. No revisions or
-scientific choices have been fabricated. Recipes with `REPLACE_*` still cannot execute. The substantive capability
+Before submission, load the resolved inputs, verify datasets/control definitions, and check batch/microbatch sizes
+fit the GPU. Team pins are filled from supplied pilot metadata; custom recipes with `REPLACE_*` still cannot execute. The substantive capability
 protocol remains unconfigured; workflow completion does not mean the scientific utility gate has been met.
 
 On Cook's login node, load the existing environment and cache exact inputs once, under persistent home storage:
@@ -556,11 +734,11 @@ are **unverified until this test succeeds on Cook**. Each test uses at most two 
 
 ```bash
 # After the smoke passes, use its printed proof path. --continuation auto adopts its tested mode.
-python experiments.py submit experiments/specs/core.json --shard-index 1 --num-shards 4 \
+python experiments.py submit runs/full-study/core/spec.json --runs-root runs/full-study/students \
   --cook-proof runs/cook-smoke-requeue/cook-proof.json
 
 # A deliberate single-allocation pilot can run without a continuation proof:
-python experiments.py submit experiments/specs/core.json --seed 0 --continuation none
+python experiments.py submit runs/full-study/core/spec.json --runs-root runs/full-study/students --continuation none
 
 python experiments.py status experiments/specs/core.json
 python experiments.py status experiments/specs/core.json --slurm

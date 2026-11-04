@@ -23,6 +23,16 @@ FILES = {"clean/train.jsonl", "clean/config.json", "watermarked/train.jsonl", "w
          "validation.jsonl", "evaluation.jsonl", "data_manifest.json"}
 
 
+def mixture_folder(fraction):
+    return f"mixtures/wm-{fraction * 100:g}pct"
+
+
+def output_files(description):
+    return FILES | {f"{mixture_folder(fraction)}/{name}"
+                    for fraction in description.get("mixture_fractions", [])
+                    for name in ("train.jsonl", "config.json", "mixture_manifest.json", "DONE")}
+
+
 def describe(spec, base_dir, ready=False):
     """Small metadata only: declaring future outputs must never scan a corpus."""
     from experiments import fields, number
@@ -30,7 +40,7 @@ def describe(spec, base_dir, ready=False):
     if prep is None:
         return None
     fields(prep, {"kind", "sources", "output_dir", "train_size", "validation_size", "evaluation_size", "seed",
-                  "teacher_revision_status", "selection", "filters"}, "preparation",
+                  "teacher_revision_status", "selection", "filters", "watermarks", "mixture_fractions"}, "preparation",
            ("kind", "sources", "output_dir", "train_size", "validation_size", "evaluation_size", "seed"))
     if prep["kind"] != KIND:
         raise ValueError(f"unknown preparation kind {prep['kind']!r}")
@@ -60,15 +70,38 @@ def describe(spec, base_dir, ready=False):
     maximum = defaults.get("max_len", config.MAX_SEQ_LEN)
     number(maximum, "max_len", integer=True, strict=True)
     watermarks = {}
+    if "watermarks" in prep:
+        fields(prep["watermarks"], set(sources), "preparation watermarks", set(sources))
+        watermarks = {name: validate_watermark(wm) for name, wm in prep["watermarks"].items()}
+    fractions = prep.get("mixture_fractions", [])
+    if not isinstance(fractions, list):
+        raise ValueError("mixture_fractions must be a list")
+    for fraction in fractions:
+        number(fraction, "mixture fraction", maximum=1)
+    if len(set(fractions)) != len(fractions):
+        raise ValueError("duplicate mixture fractions")
+    fractions = sorted(float(f) for f in fractions)
+    if len({mixture_folder(f) for f in fractions}) != len(fractions):
+        raise ValueError("mixture fractions produce conflicting directory names")
+    seen = set()
     for dataset in spec["datasets"]:
         path = (base / Path(dataset["data"].get("path", ""))).resolve()
         matches = [name for name in sources if path == output / name / "train.jsonl"]
-        if len(matches) != 1:
-            raise ValueError("prepared datasets must reference output_dir/clean or watermarked/train.jsonl")
+        wm = validate_watermark(dataset["watermark"])
+        if not matches and dataset.get("fraction") in fractions:
+            fraction = dataset["fraction"]
+            if path == output / mixture_folder(fraction) / "train.jsonl":
+                if wm != watermarks.get("watermarked"):
+                    raise ValueError("mixture detector watermark must match the declared watermarked source")
+                matches = [mixture_folder(fraction)]
+        if len(matches) != 1 or path in seen:
+            raise ValueError("prepared datasets must reference unique declared clean/watermarked or mixture outputs")
+        seen.add(path)
         name = matches[0]
-        if name in watermarks:
-            raise ValueError("preparation requires exactly one clean and one watermarked dataset")
-        watermarks[name] = validate_watermark(dataset["watermark"])
+        if name in sources:
+            if name in watermarks and watermarks[name] != wm:
+                raise ValueError("dataset watermark differs from the declared preparation source")
+            watermarks[name] = wm
     if set(watermarks) != set(sources):
         raise ValueError("preparation requires both clean and watermarked datasets")
     selection = prep.get("selection", "random")
@@ -89,15 +122,18 @@ def describe(spec, base_dir, ready=False):
                           (spec["generation"]["prompts"], output / "evaluation.jsonl")):
         if set(ref) != {"path"} or (base / Path(ref["path"])).resolve() != expected:
             raise ValueError("prepared validation/evaluation must reference the declared preparation outputs")
-    return {**copy.deepcopy(prep), "sources": sources, "output_dir": str(output),
+    result = {**copy.deepcopy(prep), "sources": sources, "output_dir": str(output),
             "student": spec["student"], "teacher": spec["teacher"], "max_len": maximum,
             "watermarks": watermarks, "system_prompt": config.SYSTEM_PROMPT,
             "selection": selection, "filters": filters}
+    if fractions:
+        result["mixture_fractions"] = fractions
+    return result
 
 
 def deferred_paths(description):
     root = Path(description["output_dir"])
-    return {str(root / name) for name in FILES if name.endswith(".jsonl")}
+    return {str(root / name) for name in output_files(description) if name.endswith(".jsonl")}
 
 
 def source_refs(spec, base_dir):
@@ -315,7 +351,7 @@ def verify_prepared(description):
     if not marker.is_file():
         raise ValueError(f"preparation output exists without completion metadata: {root}")
     meta = json.loads(marker.read_text())
-    if meta["preparation_hash"] != canonical_hash(description) or set(meta["files"]) != FILES:
+    if meta["preparation_hash"] != canonical_hash(description) or set(meta["files"]) != output_files(description):
         raise ValueError("prepared inputs belong to a different preparation configuration")
     for name, expected in meta["files"].items():
         path = root / name
@@ -421,12 +457,29 @@ def prepare(description, *, persistent=False):
                 write_rows(name + "/train.jsonl", values)
                 atomic_json(temp / name / "config.json", {**configs[name], "prepared_source": sources[name],
                             "preparation_hash": canonical_hash(description), "tokenizer_fingerprint": tokenizer_fingerprint(tok)})
+            if description.get("mixture_fractions"):
+                from mix_data import build_mixtures, write_mixture
+                clean_wm, marked_wm = description["watermarks"]["clean"], description["watermarks"]["watermarked"]
+                if (clean_wm["algorithm"] != "kgw" or marked_wm["algorithm"] != "kgw"
+                        or clean_wm["parameters"]["delta"] != 0 or marked_wm["parameters"]["delta"] <= 0):
+                    raise ValueError("mixture preparation currently requires clean and positive-strength KGW sources")
+                mixed = build_mixtures(clean_train, marked_train, size=len(train_ids),
+                                       fractions=description["mixture_fractions"], seed=description["seed"],
+                                       excluded={"validation": validation, "evaluation": evaluation})
+                exclusions = {"validation": canonical_hash(validation), "evaluation": canonical_hash(evaluation)}
+                for fraction, (values, stats) in mixed.items():
+                    stats.update(sources=sources, exclusions=exclusions,
+                                 preparation_hash=canonical_hash(description), tokenizer_fingerprint=fingerprint)
+                    write_mixture(temp / mixture_folder(fraction), values, stats,
+                                  {**configs["watermarked"], "preparation_hash": canonical_hash(description),
+                                   "tokenizer_fingerprint": fingerprint})
             atomic_json(temp / "data_manifest.json", {"description": description, "sources": sources,
                         "eligible_pairs": len(candidates), "training_ids": train_ids, "validation_ids": val_ids,
                         "evaluation_ids": eval_ids, "tokenizer_fingerprint": tokenizer_fingerprint(tok),
                         "selection_bias": "length-based selection" if description["selection"] == "shortest" else None,
                         "capability_evaluator": "unconfigured"})
-            hashes = {name: file_metadata({"path": str(temp / name)}, temp / name)["sha256"] for name in sorted(FILES)}
+            hashes = {name: file_metadata({"path": str(temp / name)}, temp / name)["sha256"]
+                      for name in sorted(output_files(description))}
             atomic_json(temp / "PREPARED.json", {"preparation_hash": canonical_hash(description), "files": hashes})
             os.rename(temp, root)
         finally:

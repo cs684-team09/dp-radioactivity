@@ -24,7 +24,8 @@ SHA = "a" * 40
 
 
 def recipe(ready=False):
-    spec = json.loads((ROOT / "experiments/specs/core.json").read_text())
+    spec = json.loads((ROOT / "tests/fixtures/specs/core.json").read_text())
+    spec["output_repo"] = None  # Scientific identity tests choose publication separately.
     if ready:
         def pin(value):
             if isinstance(value, dict):
@@ -95,8 +96,8 @@ class ExperimentTests(unittest.TestCase):
 
     def test_example_recipes_and_cross_recipe_reuse(self):
         core = experiments.expand_recipe(recipe())
-        mechanisms = experiments.expand_recipe(json.loads((ROOT / "experiments/specs/mechanisms.json").read_text()))
-        mixtures = experiments.expand_recipe(json.loads((ROOT / "experiments/specs/mixtures.json").read_text()))
+        mechanisms = experiments.expand_recipe(json.loads((ROOT / "tests/fixtures/specs/mechanisms.json").read_text()))
+        mixtures = experiments.expand_recipe(json.loads((ROOT / "tests/fixtures/specs/mixtures.json").read_text()))
         self.assertEqual(len(mechanisms), 12)
         self.assertEqual(len(mixtures), 24)
         endpoint = next(r for r in mechanisms if r["label"] == "kgw-d2__dp-eps3__seed0")
@@ -108,12 +109,12 @@ class ExperimentTests(unittest.TestCase):
             experiments.expand_recipe(recipe(), ready=True)
         experiments.expand_recipe(recipe(ready=True), ready=True)
         result = subprocess.run([sys.executable, str(ROOT / "experiments.py"), "expand",
-                                 str(ROOT / "experiments/specs/core.json"), "--seed", "0"],
+                                 str(ROOT / "tests/fixtures/specs/core.json"), "--seed", "0"],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("8 training runs", result.stdout)
         result = subprocess.run([sys.executable, str(ROOT / "experiments.py"), "expand",
-                                 str(ROOT / "experiments/specs/core.json"), "--validate-inputs"],
+                                 str(ROOT / "tests/fixtures/specs/core.json"), "--validate-inputs"],
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("full 40-character", result.stderr)

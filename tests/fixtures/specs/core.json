@@ -1,0 +1,101 @@
+{
+  "name": "core",
+  "student": {
+    "repo_id": "HuggingFaceTB/SmolLM2-360M-Instruct",
+    "revision": "REPLACE_WITH_FULL_COMMIT_SHA"
+  },
+  "teacher": {
+    "repo_id": "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+    "revision": "REPLACE_WITH_FULL_COMMIT_SHA"
+  },
+  "datasets": [
+    {
+      "name": "clean",
+      "data": {
+        "repo_id": "cs684-team09/eli5-1.7b-kgw-delta0",
+        "revision": "REPLACE_WITH_FULL_COMMIT_SHA",
+        "filename": "train.jsonl"
+      },
+      "watermark": {
+        "algorithm": "kgw",
+        "parameters": {
+          "key": 15485863,
+          "gamma": 0.25,
+          "delta": 0
+        }
+      }
+    },
+    {
+      "name": "kgw-d2",
+      "data": {
+        "repo_id": "cs684-team09/eli5-1.7b-kgw-delta2",
+        "revision": "REPLACE_WITH_FULL_COMMIT_SHA",
+        "filename": "train.jsonl"
+      },
+      "watermark": {
+        "algorithm": "kgw",
+        "parameters": {
+          "key": 15485863,
+          "gamma": 0.25,
+          "delta": 2
+        }
+      }
+    }
+  ],
+  "training_defaults": {
+    "epochs": 3,
+    "micro_batch_size": 1
+  },
+  "training": [
+    {
+      "mode": "standard"
+    },
+    {
+      "mode": "dp",
+      "epsilon": 8
+    },
+    {
+      "mode": "dp",
+      "epsilon": 3
+    },
+    {
+      "mode": "dp",
+      "epsilon": 1
+    }
+  ],
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "generation": {
+    "prompts": {
+      "repo_id": "cs684-team09/REPLACE_QUESTION_DATA_REPO",
+      "revision": "REPLACE_WITH_FULL_COMMIT_SHA",
+      "filename": "eval_heldout.jsonl"
+    },
+    "batch_size": 2
+  },
+  "detection": {
+    "budgets": [
+      1000,
+      5000,
+      10000,
+      50000
+    ],
+    "wrong_keys": [
+      42
+    ]
+  },
+  "validation": {
+    "repo_id": "cs684-team09/REPLACE_VALIDATION_REPO",
+    "revision": "REPLACE_WITH_FULL_COMMIT_SHA",
+    "filename": "validation.jsonl"
+  },
+  "snapshot_epochs": [
+    1,
+    2
+  ],
+  "output_repo_prefix": null,
+  "output_repo": "cs684-team09/radioactivity-core"
+}

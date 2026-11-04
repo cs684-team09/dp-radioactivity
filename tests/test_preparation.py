@@ -22,10 +22,10 @@ SHA = "a" * 40  # Synthetic offline fixtures only.
 
 
 def fixture(root):
-    spec = json.loads((ROOT / "experiments/specs/core.json").read_text())
+    spec = json.loads((ROOT / "tests/fixtures/specs/core.json").read_text())
     for name in ("student", "teacher"):
         spec[name]["revision"] = SHA
-    spec.update(name="paired-fixture", seeds=[0], snapshot_epochs=[], output_repo_prefix=None)
+    spec.update(name="paired-fixture", seeds=[0], snapshot_epochs=[], output_repo_prefix=None, output_repo=None)
     spec["training_defaults"].update(batch_size=4, micro_batch_size=1, epochs=1, max_len=384)
     sources = {}
     for name, delta in (("clean", 0), ("watermarked", 2)):
@@ -68,6 +68,31 @@ def remote_recipe(root):
 
 
 class ExpansionTests(unittest.TestCase):
+    def test_team_recipes_are_pinned_share_preparation_and_reuse_training(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            studies = {}
+            for name, count in (("core", 24), ("mechanisms", 12), ("mixtures", 24), ("paired", 8)):
+                spec = pipeline.read_json(ROOT / "experiments/specs" / (name + ".json"))
+                self.assertNotIn("REPLACE_", json.dumps(spec))
+                spec = prepare_data.relocate(spec, ROOT / "experiments/specs", root / name)
+                with patch.object(hf_data, "read_jsonl", side_effect=AssertionError("preview must not scan corpora")):
+                    plans = experiments.expand_recipe(spec, base_dir=root / name, ready=True)
+                self.assertEqual(len(plans), count)
+                studies[name] = plans
+            core = studies["core"][0]["preparation"]
+            self.assertEqual([core[k] for k in ("train_size", "validation_size", "evaluation_size")], [8000, 1000, 1000])
+            self.assertLessEqual(8000 + 1000 + 1000, 10642)
+            for name in ("mechanisms", "mixtures"):
+                self.assertEqual(studies[name][0]["preparation"], core)
+                self.assertEqual(studies[name][0]["generation"]["intermediate_prompts"], 1000)
+            by_label = {p["label"]: p for p in studies["core"]}
+            for plan in studies["mechanisms"]:
+                if plan["label"] in by_label:
+                    self.assertEqual(plan["training_hash"], by_label[plan["label"]]["training_hash"])
+            self.assertEqual(len(pipeline.preparations({"entries": experiments.assigned_entries(
+                studies["core"] + studies["mechanisms"] + studies["mixtures"])})), 1)
+
     def test_preview_does_not_read_future_outputs_and_identities_stay_stable(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -343,6 +368,57 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(prepare_data.prepare(self.description), output)
         after = experiments.expand_recipe(self.spec, base_dir=self.root, ready=True)
         self.assertEqual(self.plans, after)
+
+    def test_shared_raw_preparation_builds_nested_mixtures_and_trains_one(self):
+        from transformers import AutoModelForCausalLM
+        from student import train
+        spec = copy.deepcopy(self.spec)
+        spec["preparation"].update(watermarks=self.description["watermarks"], mixture_fractions=[0, .25, .5, 1])
+        core = experiments.expand_recipe(spec, base_dir=self.root, ready=True)
+        mechanism = copy.deepcopy(spec)
+        mechanism["datasets"] = mechanism["datasets"][1:]
+        self.assertEqual(experiments.expand_recipe(mechanism, base_dir=self.root, ready=True)[0]["preparation"],
+                         core[0]["preparation"])
+        mixed = copy.deepcopy(spec)
+        mixed["training"] = [{"mode": "standard"}]
+        mixed["datasets"] = [{"name": f"wm-{f * 100:g}pct", "fraction": f,
+                              "data": {"path": f"prepared/{prepare_data.mixture_folder(f)}/train.jsonl"},
+                              "watermark": self.description["watermarks"]["watermarked"]}
+                             for f in (0, .25, .5, 1)]
+        plans = experiments.expand_recipe(mixed, base_dir=self.root, ready=True)
+        self.assertEqual(plans[0]["preparation"], core[0]["preparation"])
+        description = core[0]["preparation"]
+        output = prepare_data.prepare(description)
+        self.assertTrue(prepare_data.verify_prepared(description))
+        original = pipeline.read_json(output / "data_manifest.json")
+        all_ids = set(original["training_ids"])
+        previous = set()
+        for fraction, count in ((0, 0), (.25, 4), (.5, 8), (1, 16)):
+            folder = output / prepare_data.mixture_folder(fraction)
+            rows = hf_data.read_jsonl(folder / "train.jsonl", hf_data.ANSWER_FIELDS)
+            meta = pipeline.read_json(folder / "mixture_manifest.json")
+            self.assertEqual({r["question_id"] for r in rows}, all_ids)
+            marked = {r["question_id"] for r in rows if r["source"] == "watermarked"}
+            self.assertEqual(len(marked), count)
+            self.assertTrue(previous <= marked)
+            previous = marked
+            self.assertEqual(meta["actual_fraction"], fraction)
+            self.assertEqual(meta["sources"]["clean"]["data"]["sha256"], original["sources"]["clean"]["data"]["sha256"])
+        with patch.object(prepare_data, "load_jsonl", side_effect=AssertionError("must reuse shared preparation")):
+            prepare_data.prepare(plans[0]["preparation"])
+        plan = next(p for p in plans if p["training"]["watermarked_fraction"] == .5)
+        manifest = self.root / "mixed-plan.json"
+        pipeline.atomic_json(manifest, plan)
+        model = AutoModelForCausalLM.from_pretrained(self.root / "tiny/base")
+        run = self.root / "mixed-student"
+        with patch.object(train.AutoModelForCausalLM, "from_pretrained", return_value=model):
+            train.main(["--manifest", str(manifest), "--run-dir", str(run)])
+        self.assertTrue((run / "DONE").is_file())
+        path = Path(plan["training"]["data"]["path"])
+        path.write_text(path.read_text() + "corruption\n")
+        with patch.object(train.AutoModelForCausalLM, "from_pretrained", side_effect=AssertionError("validate before load")):
+            with self.assertRaisesRegex(ValueError, "corrupt"):
+                train.main(["--manifest", str(manifest), "--run-dir", str(self.root / "refused-mixture")])
 
     def test_corrupt_or_mismatched_preparation_is_not_overwritten(self):
         output = prepare_data.prepare(self.description)
