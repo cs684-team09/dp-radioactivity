@@ -72,7 +72,7 @@ class ExpansionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             studies = {}
-            for name, count in (("core", 24), ("mechanisms", 12), ("mixtures", 24), ("paired", 8)):
+            for name, count in (("core", 8), ("mechanisms", 4), ("mixtures", 8), ("paired", 8)):
                 spec = pipeline.read_json(ROOT / "experiments/specs" / (name + ".json"))
                 self.assertNotIn("REPLACE_", json.dumps(spec))
                 spec = prepare_data.relocate(spec, ROOT / "experiments/specs", root / name)
@@ -81,8 +81,8 @@ class ExpansionTests(unittest.TestCase):
                 self.assertEqual(len(plans), count)
                 studies[name] = plans
             core = studies["core"][0]["preparation"]
-            self.assertEqual([core[k] for k in ("train_size", "validation_size", "evaluation_size")], [8000, 1000, 1000])
-            self.assertLessEqual(8000 + 1000 + 1000, 10642)
+            self.assertEqual([core[k] for k in ("train_size", "validation_size", "evaluation_size")], [4000, 1000, 1000])
+            self.assertLessEqual(4000 + 1000 + 1000, 10642)
             for name in ("mechanisms", "mixtures"):
                 self.assertEqual(studies[name][0]["preparation"], core)
                 self.assertEqual(studies[name][0]["generation"]["intermediate_prompts"], 1000)

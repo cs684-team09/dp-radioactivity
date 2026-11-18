@@ -71,10 +71,16 @@
     }
   ],
   "training_defaults": {
-    "epochs": 3,
-    "micro_batch_size": 1,
+    "epochs": 2,
+    "micro_batch_size": 2,
     "batch_size": 32,
-    "max_len": 640
+    "max_len": 640,
+    "lora_r": 8,
+    "lora_alpha": 16,
+    "lora_targets": [
+      "q_proj",
+      "v_proj"
+    ]
   },
   "training": [
     {
@@ -86,9 +92,7 @@
     }
   ],
   "seeds": [
-    0,
-    1,
-    2
+    0
   ],
   "generation": {
     "prompts": {
@@ -114,11 +118,10 @@
     "path": "../shared-data/validation.jsonl"
   },
   "snapshot_epochs": [
-    1,
-    2
+    1
   ],
   "output_repo_prefix": null,
-  "output_repo": "cs684-team09/radioactivity-mixtures",
+  "output_repo": "cs684-team09/radioactivity-mixtures-trial-4k",
   "preparation": {
     "kind": "paired_teacher_v1",
     "sources": {
@@ -150,7 +153,7 @@
       }
     },
     "output_dir": "../shared-data",
-    "train_size": 8000,
+    "train_size": 4000,
     "validation_size": 1000,
     "evaluation_size": 1000,
     "seed": 42,

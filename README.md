@@ -124,15 +124,19 @@ The inputs are raw `generations.jsonl` and `config.json` in the team's delta0 an
 no nonexistent HF training/validation/mixture repositories are referenced.
 
 The pilot found **10,642 eligible matched pairs** out of 20,000 answers per source under the existing filters.
-The full-study starting split is **8,000 training / 1,000 clean validation / 1,000 evaluation questions**, leaving
-642 eligible pairs unused. This is a feasible starting protocol, not a measured optimal training size or runtime.
-Core has 24 configurations, mechanisms has 12, and mixtures has 24; paired retains its small 16/4/8 pilot.
+The current trial split is **4,000 training / 1,000 clean validation / 1,000 evaluation questions**, leaving
+4,642 eligible pairs unused. Core has 8 configurations, mechanisms has 4, and mixtures has 8; paired retains its
+small 16/4/8 pilot. The trial keeps two epochs and seed `[0]`, uses training microbatch 2 and LoRA rank 8 / alpha 16
+on q/v projections, and preserves the generation and detection configuration. With batch 32, core has 250 steps
+per configuration (2,000 total). The earlier ~9-hour projection covers training at the previously observed speed;
+the new microbatch/adapter speed and memory use still need a Cook benchmark. Evaluation and queueing add time.
+Use this new trial directory and HF destinations rather than changing an existing resolved/frozen study.
 
 The full studies share a recipe-declared preparation stage. Their `output_dir: "../shared-data"` means that resolved
 recipes stored in sibling directories share one prepared dataset. For example:
 
 ```text
-runs/full-study/
+runs/trial-4k/
   core/spec.json
   mechanisms/spec.json
   mixtures/spec.json
@@ -153,20 +157,20 @@ runs/full-study/
 The first allocated worker filters/tokenizes paired sources and atomically prepares these datasets. The three
 full-study recipes use identical split seed, filters, pins, sizes, and declared source watermarks, so subsequent
 workers validate and reuse the preparation. Core and mechanisms reuse matching trained models when submitted
-with the same `--runs-root`. Standard and DP-epsilon-3 endpoints overlap for three seeds, so those six configurations
+with the same `--runs-root`. Standard and DP-epsilon-3 endpoints overlap for seed 0, so those two configurations
 need not be retrained after core completes. Each experiment archive includes its assigned configurations, even
 when artifacts were reused.
 
-Mixtures use exactly the same 8,000 training question IDs and preserve dataset size. Watermarked example counts
-are 0 / 2,000 / 4,000 / 8,000, selected with deterministic nested prefixes. `mix_data.py` builds mixtures inside
+Mixtures use exactly the same 4,000 training question IDs and preserve dataset size. Watermarked example counts
+are 0 / 1,000 / 2,000 / 4,000, selected with deterministic nested prefixes. `mix_data.py` builds mixtures inside
 preparation; manifests retain actual counts, source digests, exclusions, and row provenance. No separate HF input
 publication or manual mixture-building command is needed for these recipes. Custom preparation can set
 `mixture_fractions` and explicit `watermarks` for both sources; a study may train on a subset of prepared datasets.
 A changed shared configuration is refused rather than overwriting data. Put a changed study under a new common
 parent directory.
 
-Full studies retain three epochs, seeds `[0,1,2]`, the declared epsilon/ablation settings, epoch-1/epoch-2 snapshots,
-training microbatch 1, and generation batch 2. They use up to 512 generated tokens on each of 1,000 evaluation
+The trial studies retain the declared epsilon/ablation settings, save an epoch-1 snapshot, and use the final
+epoch-2 adapter. Generation batch remains 2. They use up to 512 generated tokens on each of 1,000 evaluation
 questions. `generation.intermediate_prompts: 1000` evaluates all 1,000 at intermediate checkpoints too; custom
 recipes omitting that setting retain the evaluator's 128-question cap. Evidence budgets are 1K/5K/10K/50K unique
 eligible events; available evidence is measured, never guaranteed by question counts alone. Capability scoring
@@ -177,19 +181,19 @@ Load/preview/run core from the login node after updating code and passing a new 
 
 ```bash
 HF_HUB_OFFLINE=0 python experiments.py load experiments/specs/core.json \
-  --out runs/full-study/core/spec.json
-python experiments.py expand runs/full-study/core/spec.json
-python experiments.py submit runs/full-study/core/spec.json \
-  --runs-root runs/full-study/students \
+  --out runs/trial-4k/core/spec.json
+python experiments.py expand runs/trial-4k/core/spec.json
+python experiments.py submit runs/trial-4k/core/spec.json \
+  --runs-root runs/trial-4k/students \
   --cook-proof runs/cook-smoke-configured/cook-proof.json
 ```
 
 The proof above must come from a successfully completed opt-in test of this code:
 `python -m cluster.smoke submit --directory runs/cook-smoke-configured --continuation requeue`.
 Wait for a `passed` proof before submission. After core finishes, repeat load/expand/submit for mechanisms and then
-mixtures, using `runs/full-study/mechanisms/spec.json` and `runs/full-study/mixtures/spec.json`, respectively,
+mixtures, using `runs/trial-4k/mechanisms/spec.json` and `runs/trial-4k/mixtures/spec.json`, respectively,
 with the same runs root. Do not submit workers concurrently for one person. Outputs target private
-`cs684-team09/radioactivity-core`, `radioactivity-mechanisms`, and `radioactivity-mixtures` repositories. Select a
+`cs684-team09/radioactivity-core-trial-4k`, `radioactivity-mechanisms-trial-4k`, and `radioactivity-mixtures-trial-4k` repositories. Select a
 new output repository for a new assignment if one already contains a different frozen experiment.
 
 Repository IDs, filenames, commit SHAs, seeds and hyperparameters can be versioned. They do not grant access to
@@ -201,7 +205,7 @@ quality, and HF write permission still need verification on Cook; local tests us
 ## One HF repository for a complete experiment
 
 Set the exact destination with `output_repo` (not a prefix). The team recipes target private repositories under
-`cs684-team09`: `radioactivity-core`, `radioactivity-mechanisms`, `radioactivity-mixtures`, and
+`cs684-team09`: `radioactivity-core-trial-4k`, `radioactivity-mechanisms-trial-4k`, `radioactivity-mixtures-trial-4k`, and
 `radioactivity-pilot` (paired recipe). A write-enabled team account is required. Override the destination for a new
 frozen assignment; do not reuse a repository already holding a different assignment. For a new experiment:
 
@@ -308,8 +312,9 @@ python experiments.py expand experiments/specs/mechanisms.json
 python experiments.py expand experiments/specs/mixtures.json
 ```
 
-The example core recipe expands to **24** runs: two datasets × four training settings × three seeds. Counts are
-computed from the lists: adding a fourth DP epsilon alongside standard training gives **30** runs. Select a single
+The current core recipe expands to **8** runs: two datasets × four training settings × one seed. Counts are
+computed from the lists: adding a fourth DP epsilon alongside standard training gives **10** runs; restoring three
+seeds gives 24 runs for the original four training settings. Select a single
 configuration with `--run-id <printed-id>` when previewing. Configured mechanism and mixture recipes prepare inputs
 from the same pinned raw sources as core. The standalone `mix_data.py` CLI remains available for custom datasets.
 
@@ -668,14 +673,14 @@ the same uploader after evaluation; no evaluation command publishes by default.
 ## Phase 4: one sequential Cook worker per person
 
 `experiments.py submit` sorts unique training configurations and assigns sorted position modulo teammate count.
-The example core matrix has 24 configurations: four shards get six each. Matrix sizes remain dynamic; assignments
+The current core matrix has 8 configurations: legacy four-way sharding would assign two each. Matrix sizes remain dynamic; assignments
 balance counts, not GPU hours. A worker requests **one node, one GPU, and one task**, and finishes its assigned runs
 sequentially. Four teammates therefore run up to four students concurrently. No array or multi-GPU worker is used.
 Other manually submitted jobs still count toward your cluster allowance; inspect `squeue -u "$USER"` first.
 
 ```bash
 # The default one-experiment-repo mode uses a complete unsharded recipe.
-python experiments.py submit runs/full-study/core/spec.json --runs-root runs/full-study/students --dry-run
+python experiments.py submit runs/trial-4k/core/spec.json --runs-root runs/trial-4k/students --dry-run
 # Legacy sharding/filtering requires selecting per-run publication in a separate resolved recipe.
 HF_HUB_OFFLINE=0 python experiments.py load experiments/specs/core.json \
   --out runs/sharded-study/core/spec.json \
@@ -734,11 +739,11 @@ are **unverified until this test succeeds on Cook**. Each test uses at most two 
 
 ```bash
 # After the smoke passes, use its printed proof path. --continuation auto adopts its tested mode.
-python experiments.py submit runs/full-study/core/spec.json --runs-root runs/full-study/students \
+python experiments.py submit runs/trial-4k/core/spec.json --runs-root runs/trial-4k/students \
   --cook-proof runs/cook-smoke-requeue/cook-proof.json
 
 # A deliberate single-allocation pilot can run without a continuation proof:
-python experiments.py submit runs/full-study/core/spec.json --runs-root runs/full-study/students --continuation none
+python experiments.py submit runs/trial-4k/core/spec.json --runs-root runs/trial-4k/students --continuation none
 
 python experiments.py status experiments/specs/core.json
 python experiments.py status experiments/specs/core.json --slurm

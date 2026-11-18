@@ -19,7 +19,7 @@ class ExperimentPublicationTests(unittest.TestCase):
         original = experiments.expand_recipe(spec)
         spec["output_repo"] = "fixture/complete-study"
         changed = experiments.expand_recipe(spec)
-        self.assertEqual(len(changed), 24)
+        self.assertEqual(len(changed), 8)
         for left, right in zip(original, changed):
             for key in ("training_hash", "generation_hash", "detection_hash"):
                 self.assertEqual(left[key], right[key])
@@ -42,7 +42,7 @@ class ExperimentPublicationTests(unittest.TestCase):
             pipeline.atomic_json(source, spec)
             work = experiments.make_worklist([source], root / "students")
             self.assertEqual(work["experiment_repo"], "fixture/complete-study")
-            self.assertEqual(len(work["entries"]), 24)
+            self.assertEqual(len(work["entries"]), 8)
             for entry in work["entries"]:
                 self.assertFalse(any(op.startswith("upload:") for op, _ in
                                      pipeline.stage_commands(work, entry, root / "worker")))
