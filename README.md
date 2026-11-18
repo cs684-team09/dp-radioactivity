@@ -104,16 +104,57 @@ python -m teacher.filter runs/eli5_1.7b_kgw_d{0,1,2,4}_g25
 
 Applies the same filters to every run, in order:
 1. **Length:** 200 ≤ tokens ≤ 512 and finished with EOS.
-2. **Repetition:** some word 4-gram occurs more than 3 times, or distinct 4-grams / all 4-grams < 0.5.
-   Note: this also catches topic phrases a long answer naturally repeats (e.g. "the rising sun flag" 6 times).
+2. **Repetition:** some word 4-gram occurs more than `config.MAX_NGRAM_REPEATS` (5) times, or distinct 4-grams /
+   all 4-grams < 0.5. The limit was 3 at first; that also dropped answers that naturally repeat a topic phrase
+   (e.g. "the rising sun flag"), and left only 4,171 of 20,000 questions usable in all four runs (6,526 at 5).
+   Changing it needs no regeneration, only re-running the filter.
 3. **Formatting:** more than 2 lines starting with `-`, `*`, `#` or `N.`.
 
 Then it keeps only questions that survived in **all** runs given and writes each run's answers to
 `<run>/train.jsonl` in question-pool order (the pool is already shuffled with seed 42). The first k lines of every
 run's `train.jsonl` are the same k questions, so the nested training subsets (10k, 25k, 50k, 100k) are prefixes.
-Generation follows the pool order too, so extending the runs only appends: a subset taken early doesn't change later. `<run>/filter_log.json` counts what
+Generation follows the pool order too, so extending the runs only appends. Re-asking (below) adds questions to the
+shared list wherever they fall in pool order, so re-run the filter after the last round and before training: a
+subset from an earlier `train.jsonl` isn't stable. `<run>/filter_log.json` counts what
 each filter removed, and the truncation rate. If more than 20% of answers hit 512 tokens, the plan is to raise
 `MAX_NEW_TOKENS` to 640 and regenerate.
+
+### Re-asking the questions that failed in one run
+
+Questions usable in all four runs are few, because each run loses different questions (δ=4 loses the most). To get
+more, the teacher answers again **only** the questions that fail in exactly one run, and **only in that run**. The
+other three runs already have a good answer for it, so one new good answer makes it usable everywhere.
+
+```bash
+# 1. Where the four finished runs are (Cook, or downloaded from Hugging Face): list what to re-ask in round 1.
+python -m teacher.filter runs/eli5_1.7b_kgw_d{0,1,2,4}_g25 --retry-round 1
+#    -> <run>/retry_ids_round1.json per run, and "N questions usable in all 4 runs". Share the files (upload.py does).
+
+# 2. Re-ask. One job per run and shard; --shard K/S splits a list so several people can share it (δ=4 has ~70% of round 1).
+sbatch --job-name=retry_d4_s1 teacher/generate.sbatch --run-dir runs/eli5_1.7b_kgw_d4_g25 --delta 4 \
+    --retry-ids runs/eli5_1.7b_kgw_d4_g25/retry_ids_round1.json --round 1 --shard 1/4
+
+# 3. When every shard is finished (<run>/retries_r1_s*.DONE), put the files in one place and filter again;
+#    it prints the new shared count and, with --retry-round 2, the questions still failing in exactly one run.
+python -m teacher.filter runs/eli5_1.7b_kgw_d{0,1,2,4}_g25 --retry-round 2
+```
+
+Repeat until there are enough shared questions (about 8,000 answers in round 1, fewer in later rounds), then run the
+filter once more without `--retry-round` and train.
+
+- **Where answers go:** the re-asked answers are in `<run>/retries_r<round>[_s<K>of<S>].jsonl` (same row format plus
+  `round`). `generations.jsonl` is never changed. For each question the filter uses the original answer if it passes,
+  else the first re-asked one that passes; `train.jsonl` rows from a re-ask have a `round` field, and `filter_log.json`
+  has `rescued_by_retry`.
+- **Same 2-hour rules as the first generation:** the job resubmits itself 5 min before its time limit, skips questions
+  already in its `retries_*.jsonl` and writes a `.DONE` marker when finished. The re-asking uses seeds the first run
+  never used, and a list file is never overwritten (the filter refuses a round number that exists).
+- **Uploads:** with `HF_REPO` set a re-asking job uploads only `retries_r*.jsonl` and the lists (`upload.py
+  --retries-only`), so someone's old local `train.jsonl` can't overwrite a newer one. Several people can upload to the
+  same repo, their shard files have different names. To merge, download the repo into the run dir and run the filter.
+- **Selection:** a re-asked answer is kept because it passed the filters, so the data is a little selected. Earlier
+  numbers show kept answers have almost the same watermark strength as all answers (δ=4: mean z 18.35 vs 18.54), but
+  check it again on the final `train.jsonl` and say so in any report.
 
 ## Detection: `detect.py`
 
@@ -173,6 +214,7 @@ print(score(token_ids, green))  # {'n_scored', 'n_green', 'z', 'p'}
   that is ~4,400 (or ~8,600) shared training examples, below the 10k subset.
 - **Repetition rule:** "a 4-gram more than 3 times" removes ~15% of good δ=0 answers, mostly for repeating the topic
   phrase (e.g. "the bending of light"). With "more than 5 times", the share kept in all four runs is 32%, in δ 0–2 60%.
+  The repo now uses 5 (`config.MAX_NGRAM_REPEATS`).
 - **Speed:** 480 questions in ~20 minutes per run (~165 tok/s), so 20,000 take ~14 GPU-hours per run.
 
 ## Data on Hugging Face

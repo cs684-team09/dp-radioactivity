@@ -21,6 +21,11 @@ distillation, and watermark radioactivity. The direction may drift from the prop
   finished_with_eos, token_ids}`. `teacher/filter.py` writes `train.jsonl` per run: the same questions in the same
   order for every δ; nested training subsets are its first k lines. Students train on `train.jsonl`, not
   `generations.jsonl`.
+- Re-asking: questions failing in exactly one run are re-answered in that run only (`python -m teacher.filter <runs>
+  --retry-round N`, then `generate.py --retry-ids ... --round N [--shard K/S]`). New answers go to
+  `<run>/retries_r*.jsonl`, never into `generations.jsonl`; the filter takes each question's first passing answer.
+  Re-run the filter after the last round and before training (subsets of an older `train.jsonl` change). The repetition
+  limit is `config.MAX_NGRAM_REPEATS` (5); Yogesh's `experiment-pipeline` branch has its own copy of the rule.
 - The KGW green lists depend on SmolLM2 token ids: score students on their own `token_ids` with `detect.py`/`kgw.py`.
 - Data goes to private Hugging Face dataset repos via `upload.py`, not to git (`runs/` and `data/` are gitignored).
   The old `runs/gen_kgw_*` (360M teacher, Alpaca, old row format) are a pilot only; don't mix them with ELI5 runs.

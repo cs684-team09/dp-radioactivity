@@ -16,7 +16,9 @@ from pathlib import Path
 
 from huggingface_hub import CommitOperationAdd, HfApi
 
-FILES = ["generations.jsonl", "train.jsonl", "config.json", "filter_log.json", "scores.jsonl", "summary.json"]
+FILES = ["generations.jsonl", "train.jsonl", "config.json", "filter_log.json", "scores.jsonl", "summary.json", "DONE"]
+# Re-asking (teacher/generate.py --retry-ids): the new answers, and the lists of questions that were re-asked.
+RETRY_GLOBS = ["retries_r*.jsonl", "retry_ids_round*.json"]
 # Student run: student/generate.py writes eval/ (trained student) and eval_base/ (--base-only control).
 STUDENT_EVAL_DIRS = ["eval", "eval_base"]
 STUDENT_EVAL_FILES = ["generations.jsonl", "config.json", "scores.jsonl", "summary.json", "DONE"]
@@ -51,6 +53,8 @@ Each line of `generations.jsonl`: `question_id` (row index in the ELI5 `pair` tr
 EOS stripped). `train.jsonl` has the answers that passed teacher/filter.py, in the shared training order
 (its first k lines are the k-question training subset); `filter_log.json` counts what each filter removed.
 `config.json` has every setting; `scores.jsonl` / `summary.json` are detection results, if present.
+`retries_r*.jsonl` (if present) are second-chance answers for questions this run failed (extra field `round`);
+`train.jsonl` uses the original answer if it passed, else the first re-asked one that passed.
 """
 
 
@@ -100,9 +104,23 @@ def main():
                                                  "cs684-team09/student-d2-eps3 (student run)")
     p.add_argument("--public", action="store_true", help="make a new repo public (default: private)")
     p.add_argument("--partial", action="store_true", help="allow a run that isn't finished (no DONE marker)")
+    p.add_argument("--retries-only", action="store_true",
+                   help="teacher run: upload only the re-asked answers and lists (retries_r*.jsonl, retry_ids_round*.json), "
+                        "so a stale local generations.jsonl or train.jsonl can't overwrite newer ones")
     args = p.parse_args()
 
     run = Path(args.run_dir)
+    if args.retries_only:
+        paths = sorted(f.name for g in RETRY_GLOBS for f in run.glob(g))
+        api = HfApi()
+        print(f"logged in as {api.whoami()['name']}")
+        url = api.create_repo(args.repo, repo_type="dataset", private=not args.public, exist_ok=True)
+        if paths:
+            api.create_commit(args.repo, operations=[CommitOperationAdd(path_in_repo=f, path_or_fileobj=str(run / f))
+                                                     for f in paths],
+                              repo_type="dataset", commit_message=f"Re-asked answers from {run.name}")
+        print(f"uploaded {paths} to {url}")
+        return
     done = (run / "DONE").exists()
     if not done and not args.partial:
         raise SystemExit(f"{run} has no DONE marker, the run isn't finished (use --partial to upload anyway)")
@@ -123,7 +141,7 @@ def main():
         status = (f"finished, {n} answers" if done else
                   f"in progress, {n} of {cfg['n_prompts']} answers (updated after every ~1.5 h job; "
                   "answers are appended in question order, earlier ones never change)")
-        paths = [f for f in FILES if (run / f).exists()]
+        paths = [f for f in FILES if (run / f).exists()] + sorted(f.name for g in RETRY_GLOBS for f in run.glob(g))
         readme = card(run, cfg, status)
 
     api = HfApi()

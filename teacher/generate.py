@@ -6,6 +6,13 @@ Answers the first --n-prompts questions of --prompts (made by prep_eli5.py).
 Writes <run-dir>/config.json and appends one batch at a time to <run-dir>/generations.jsonl.
 On restart it skips questions that are already done; it writes <run-dir>/DONE at the end.
 --n-prompts can be raised on a finished run's config to extend it (earlier answers stay the same).
+
+Re-asking (--retry-ids): answers each question in a list again, with a fresh seed, for a finished run. The list
+(retry_ids_round<N>.json) comes from `python -m teacher.filter <runs> --retry-round N`: the questions that fail the
+filters in this run only. The new answers go to <run>/retries_r<N>[_s<K>of<S>].jsonl (same row format plus "round");
+generations.jsonl is never touched, and teacher/filter.py picks each question's first passing answer.
+--shard K/S takes every S-th question of the list, so S people (or jobs) can split a round; each writes its own file.
+Resuming works as above: finished questions are skipped, and <run>/retries_r<N>[...].DONE marks the end.
 """
 import argparse
 import fcntl
@@ -35,6 +42,9 @@ def parse_args():
     p.add_argument("--model", default=config.TEACHER)
     p.add_argument("--batch-size", type=int, default=12, help="12 fits SmolLM2-1.7B with 512 new tokens in 11 GB")
     p.add_argument("--fp16", action="store_true")
+    p.add_argument("--retry-ids", help="re-ask the questions in this retry_ids_round<N>.json instead of the pool")
+    p.add_argument("--round", type=int, default=1, help="re-asking round N (must match the list's round)")
+    p.add_argument("--shard", default="1/1", help="K/S: only every S-th question of the list, starting at the K-th")
     return p.parse_args()
 
 
@@ -73,13 +83,18 @@ def main():
     args = parse_args()
     run = Path(args.run_dir)
     run.mkdir(parents=True, exist_ok=True)
-    lock = (run / ".lock").open("w")  # held until exit, so two jobs never append to the same run
+    retry = args.retry_ids is not None
+    shard, n_shards = map(int, args.shard.split("/"))
+    tag = f"retries_r{args.round}" + (f"_s{shard}of{n_shards}" if n_shards > 1 else "")
+    out = run / (f"{tag}.jsonl" if retry else "generations.jsonl")
+    marker = run / (f"{tag}.DONE" if retry else "DONE")
+    lock = (run / (f".lock.{tag}" if retry else ".lock")).open("w")  # held until exit: one job per output file
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        raise SystemExit(f"another generate.py is already writing to {run}")
-    if (run / "DONE").exists():
-        print(f"{run}/DONE exists, nothing to do")
+        raise SystemExit(f"another generate.py is already writing {out}")
+    if marker.exists():
+        print(f"{marker} exists, nothing to do")
         return
     print(f"git commit: {git_commit()}", flush=True)
     print(f"model: {args.model}, delta: {args.delta}, batch size: {args.batch_size}", flush=True)
@@ -93,18 +108,21 @@ def main():
     dtype = torch.float16 if args.fp16 else torch.float32
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
 
-    cfg = {k: v for k, v in vars(args).items() if k != "run_dir"}
+    cfg = {k: v for k, v in vars(args).items() if k not in ("run_dir", "retry_ids", "round", "shard")}
     cfg.update(system_prompt=config.SYSTEM_PROMPT, temperature=config.TEMPERATURE, top_p=config.TOP_P,
                max_new_tokens=config.MAX_NEW_TOKENS, seed=config.SEED, key=config.KEY, gamma=config.GAMMA,
                context_width=1, vocab_size=model.config.vocab_size)
     cfg_path = run / "config.json"
+    if retry and not cfg_path.exists():
+        raise SystemExit(f"{cfg_path} not found: --retry-ids re-asks questions of an existing run")
     if cfg_path.exists():
         old = json.loads(cfg_path.read_text())
-        diff = {k: (old.get(k), cfg[k]) for k in FIXED if old.get(k) != cfg[k]}
+        diff = {k: (old.get(k), cfg[k]) for k in FIXED if old.get(k) != cfg[k] and not (retry and k == "prompts")}
         if diff:
             raise SystemExit(f"{cfg_path} doesn't match these settings (old, new): {diff}")
-    cfg["git_commit"] = git_commit()
-    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
+    if not retry:  # a re-asking job leaves the run's config.json alone
+        cfg["git_commit"] = git_commit()
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
 
     # The watermark goes on the raw logits, then temperature and top-p. The model's own
     # generation_config is replaced so none of its defaults add more sampling processors.
@@ -117,9 +135,16 @@ def main():
         pad_token_id=tok.pad_token_id, eos_token_id=tok.eos_token_id)
     stop_ids = {tok.eos_token_id, tok.pad_token_id}
 
-    out = run / "generations.jsonl"
     done = load_done_ids(out, key="question_id")
-    prompts = load_prompts(args.prompts, args.n_prompts)
+    if retry:  # question text comes from the run's own answers; the list fixes the order, so batches are stable
+        asked = {r["question_id"]: r["question"] for r in map(json.loads, (run / "generations.jsonl").read_text().splitlines())}
+        ids = json.loads(Path(args.retry_ids).read_text())[shard - 1::n_shards]
+        if any(i not in asked for i in ids):
+            raise SystemExit(f"{args.retry_ids} has question ids that {run}/generations.jsonl doesn't")
+        prompts = [(i, asked[i]) for i in ids]
+        print(f"re-asking round {args.round}, shard {shard}/{n_shards}: {len(prompts)} questions", flush=True)
+    else:
+        prompts = load_prompts(args.prompts, args.n_prompts)
     batches = [prompts[i:i + args.batch_size] for i in range(0, len(prompts), args.batch_size)]
     print(f"{len(done)}/{len(prompts)} questions already done", flush=True)
 
@@ -128,7 +153,8 @@ def main():
             if all(i in done for i, _ in batch):
                 continue
             t0 = time.time()
-            torch.manual_seed(config.SEED * 1_000_003 + b)  # same batch -> same samples after a restart
+            # same batch -> same samples after a restart; a re-asking round gets seeds the original run never used
+            torch.manual_seed(config.SEED * 1_000_003 + (args.round * 1_000_000 if retry else 0) + b)
             texts = [config.render(tok, q) for _, q in batch]
             enc = tok(texts, return_tensors="pt", padding=True, add_special_tokens=False).to(device)
             with torch.no_grad():
@@ -139,10 +165,11 @@ def main():
                     continue
                 end = next((k for k, t in enumerate(ids) if t in stop_ids), None)
                 ids = ids if end is None else ids[:end]
-                lines.append(json.dumps({"question_id": i, "question": question,
-                                         "answer": tok.decode(ids, skip_special_tokens=True),
-                                         "num_answer_tokens": len(ids), "finished_with_eos": end is not None,
-                                         "token_ids": ids}))
+                row = {"question_id": i, "question": question, "answer": tok.decode(ids, skip_special_tokens=True),
+                       "num_answer_tokens": len(ids), "finished_with_eos": end is not None, "token_ids": ids}
+                if retry:
+                    row["round"] = args.round
+                lines.append(json.dumps(row))
                 done.add(i)
             f.write("".join(line + "\n" for line in lines))
             f.flush()
@@ -153,7 +180,7 @@ def main():
             print(f"batch {b + 1}/{len(batches)}: {len(done)}/{len(prompts)} done, "
                   f"{n_new / dt:.0f} tok/s, {1000 * dt / n_steps:.0f} ms/step{mem}", flush=True)
 
-    (run / "DONE").write_text(f"{len(done)} questions\n")
+    marker.write_text(f"{len(done)} questions\n")
     print("done", flush=True)
 
 

@@ -16,6 +16,11 @@
 # the same arguments; generate.py resumes from generations.jsonl and stops once DONE exists.
 # With HF_REPO set (sbatch --export=ALL,HF_REPO=<user>/<repo> ...), every job uploads the run with
 # upload.py --partial when it ends, so Hugging Face is at most one job behind. Resubmits inherit HF_REPO.
+# Re-asking the questions that failed in this run only (see the README), one shard of four:
+#   sbatch --job-name=retry_d4_s1 teacher/generate.sbatch --run-dir runs/eli5_1.7b_kgw_d4_g25 --delta 4 \
+#       --retry-ids runs/eli5_1.7b_kgw_d4_g25/retry_ids_round1.json --round 1 --shard 1/4
+# It resubmits itself the same way and stops when retries_r1_s1of4.DONE exists. Its upload (HF_REPO set) sends
+# only the retries_r*.jsonl and retry_ids files, never generations.jsonl or train.jsonl.
 
 . /etc/profile
 module purge
@@ -32,7 +37,8 @@ run_dir() {
 
 upload() {  # before resubmitting, so the next job isn't appending while the file uploads
     [ -n "$HF_REPO" ] || return 0
-    HF_HUB_OFFLINE=0 python upload.py "$(run_dir "$@")" --repo "$HF_REPO" --partial || echo "upload failed"
+    local only=; case " $* " in *" --retry-ids "*) only=--retries-only;; esac
+    HF_HUB_OFFLINE=0 python upload.py "$(run_dir "$@")" --repo "$HF_REPO" --partial $only || echo "upload failed"
 }
 
 resubmit() {

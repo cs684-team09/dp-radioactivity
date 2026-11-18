@@ -28,6 +28,10 @@ MIN_ANSWER_TOKENS = 200
 MAX_ANSWER_TOKENS = MAX_NEW_TOKENS
 MAX_SEQ_LEN = 640
 
+# Repetition rule of teacher/filter.py: an answer is dropped if some word 4-gram occurs more than this many times.
+# (A filter, not a generation setting: changing it doesn't need regenerating, only re-running teacher/filter.py.)
+MAX_NGRAM_REPEATS = 5
+
 
 def build_messages(question):
     """The chat messages for a question. Always pass the system message: never rely on a template default."""
