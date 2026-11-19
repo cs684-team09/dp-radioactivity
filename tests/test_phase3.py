@@ -370,3 +370,26 @@ class SeedAggregationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(HAS_ML, "ML dependencies unavailable")
+class SharedBaseLockTests(unittest.TestCase):
+    def test_acquire_fails_at_once_by_default_and_waits_for_a_shared_base_writer(self):
+        import threading
+        import time
+        from student.generate import acquire
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".analysis.lock"
+            with path.open("a") as holder, path.open("a") as other:
+                acquire(holder, path)
+                with self.assertRaisesRegex(ValueError, "another generator or evaluator"):
+                    acquire(other, path)
+                threading.Timer(0.3, lambda: fcntl.flock(holder, fcntl.LOCK_UN)).start()
+                started = time.monotonic()
+                real_sleep = time.sleep  # acquire() polls every 10 s: poll fast here (time.sleep is one global function)
+                with patch("student.generate.time.sleep", lambda s: real_sleep(0.05)):
+                    acquire(other, path, wait=5)
+                self.assertGreaterEqual(time.monotonic() - started, 0.25)
+                with path.open("a") as third:
+                    with self.assertRaises(ValueError):
+                        acquire(third, path)

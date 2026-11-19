@@ -50,6 +50,22 @@ def parse_args(argv=None):
     return args
 
 
+BASE_LOCK_WAIT = 4 * 3600  # seconds a worker waits for another worker that is writing the shared base collection
+
+
+def acquire(handle, path, wait=0):
+    """Exclusive lock on an open file. Fails at once if someone holds it, or after polling for `wait` seconds."""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise ValueError(f"another generator or evaluator is writing to {path}")
+            time.sleep(10)
+
+
 def load_prompts(path, n):
     ref = path if isinstance(path, dict) else reference(path)
     rows, _ = load_jsonl(ref)
@@ -142,11 +158,9 @@ def generate(args, prepared=None):
     out = Path(args.out_dir or Path(args.train_run) / default)
     out.mkdir(parents=True, exist_ok=True)
     with (out / ".lock").open("a") as lock, (out / ".analysis.lock").open("a") as analysis_lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(analysis_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError(f"another generator is writing to {out}")
+        wait = BASE_LOCK_WAIT if args.base_only else 0  # the base collection is shared by all workers of a runs root
+        acquire(lock, out, wait)
+        acquire(analysis_lock, out, wait)
         path = out / "generations.jsonl"
         config_path = out / "config.json"
         if config_path.exists():

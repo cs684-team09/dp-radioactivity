@@ -146,6 +146,13 @@ class AssignmentTests(unittest.TestCase):
                         experiments.main(args)
                 with self.assertRaises(SystemExit):
                     experiments.main(args[:-1] + ["requeue"])
+                # --max-active-jobs lets one person run several workers (one per shard) at the same time.
+                with patch.object(experiments, "slurm_jobs", return_value=[["123", "dpw-test", "RUNNING"]]):
+                    receipt = experiments.main(args + ["--wave", "second", "--max-active-jobs", "2"])
+                    self.assertEqual(receipt["state"], "accepted")
+                    with self.assertRaises(SystemExit):
+                        experiments.main(args + ["--wave", "third", "--max-active-jobs", "1"])
+                self.assertEqual(len(list((root / "workers").glob("*/worklist.json"))), 2)
 
 
 class ContinuationTests(unittest.TestCase):

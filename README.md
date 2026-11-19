@@ -10,6 +10,49 @@ The repository includes teacher generation, student training, watermark evaluati
 pipeline. Experiment choices belong in JSON recipes or command-line overrides; Python does not select a special
 experiment profile.
 
+## Core study on the ELI5 data: 16 students (`experiments/specs/core4.json`)
+
+The main experiment: the 360M student fine-tuned on the teacher's answers at δ = 0, 1, 2, 4, each with standard
+training and DP-SGD at ε = 8, 3, 1. That is 4 × 4 = **16 trainings**, one seed, 2 epochs, LoRA r = 8. Each student
+trains on the first 10,000 questions of the shared 11,186 (`train_10k.jsonl`, the same 10,000 questions for every δ),
+validates on 1,000 other clean answers and is evaluated on the 1,000 held-out questions (z-test at 1k/5k/10k/50k tokens,
+wrong-key null, at epoch 1 on 128 questions and at the end on all 1,000; the untrained student is evaluated once and shared).
+
+**Where the data is** (all private, in the `cs684-team09` org): the four `eli5-1.7b-kgw-delta{0,1,2,4}` datasets
+(each has `train.jsonl` = 11,186 questions, plus `train_10k.jsonl`) and `eli5-1.7b-eval` (`validation.jsonl`,
+`eval_heldout.jsonl`). `core4.json` pins them by commit. `make_splits.py` makes and (once, by one person) uploads the
+extra files from the pinned `train.jsonl` commits; it checks their md5, that the four sets have identical questions,
+and that train, validation and held-out questions do not overlap.
+
+```bash
+# Once, by one person: make and upload the split files, then paste the printed commits into core4.json and push it.
+python make_splits.py --upload
+
+# Every person, on the Cook login node (module + venv as in "Running on Cook"; `hf auth login` once):
+git pull                              # everyone must run the same commit: a worker refuses to resume if code changed
+HF_HUB_OFFLINE=0 python experiments.py load experiments/specs/core4.json --out runs/core4/spec.json   # download only
+python experiments.py expand runs/core4/spec.json                      # must print 16 training runs
+python -m cluster.smoke submit --directory runs/cook-smoke --continuation requeue   # per person and per commit;
+                                                                       # wait for runs/cook-smoke/cook-proof.json "passed"
+
+# One worker (one GPU) per shard. The 16 shards are sorted by run id, so the 4 runs of one mode (e.g. all dp-eps1)
+# are shards 0-3, the next mode 4-7, and so on. Person k (0-3) takes shards k, k+4, k+8, k+12: one run of each mode.
+for i in 0 4 8 12; do      # person 0; person 1: 1 5 9 13; person 2: 2 6 10 14; person 3: 3 7 11 15
+  python experiments.py submit runs/core4/spec.json --runs-root runs/core4/students --num-shards 16 --shard-index $i \
+      --max-active-jobs 4 --cook-proof runs/cook-smoke/cook-proof.json --dry-run     # drop --dry-run to submit
+done
+python experiments.py status runs/core4/spec.json --runs-root runs/core4/students --slurm
+```
+
+`--max-active-jobs` (default 1, Yogesh's one-worker-per-person rule) is how one person runs 4 workers at once; check
+`squeue -u "$USER"` and the Cook guide first, since the cluster may cap your GPUs. Results stay on Cook in
+`runs/core4/students/` (nothing is uploaded: `output_repo` is null). When your workers finish, make your CSV with
+`python aggregate.py experiments/specs/core4.json --runs-root runs/core4/students --out summary_<name>.csv`
+(runs of the other people show up as missing) and copy the CSVs to the laptop with `rsync` (no checkpoints).
+Workers that share a runs root share the untrained-student evaluation: the first to need it writes it and the others
+wait for it (up to 4 h), then reuse it. Open points: GPU memory and run times are not measured yet (training micro-batch 2,
+evaluation batch 8); the older `core`/`mechanisms`/`mixtures`/`paired` recipes below still use the first-pilot pins (δ 0 vs 2).
+
 ## Load, expand, and run any recipe
 
 After updating the code on Cook, load the existing module/venv and authenticate to HF once:

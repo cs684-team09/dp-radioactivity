@@ -412,8 +412,9 @@ def submit_work(args):
     # One registry lock covers the check/accept window across all this person's assignments.
     with locked(PERSON_SUBMIT_LOCK), locked(Path(work["runs_root"]) / "workers" / ".submit.lock"):
         active = slurm_jobs()
-        if active:
-            raise ValueError(f"this person already has active/pending Slurm jobs: {active}; wait or cancel them before requesting another node")
+        if len(active) >= args.max_active_jobs:
+            raise ValueError(f"this person already has {len(active)} active/pending Slurm job(s): {active}; wait or cancel them, "
+                             f"or raise --max-active-jobs (now {args.max_active_jobs}) if the cluster allows more GPUs at once")
         # An uncertain sbatch may have accepted a job even if its response was lost.
         for receipt in (Path(work["runs_root"]) / "workers").glob("*/submission.json"):
             if json.loads(receipt.read_text()).get("state") == "requesting":
@@ -497,6 +498,9 @@ def main(argv=None):
     submit.add_argument("--continuation", choices=["auto", "requeue", "dependent", "none"], default="auto")
     submit.add_argument("--cook-proof", help="passed short Cook smoke receipt for this code/account/mode")
     submit.add_argument("--retry-failed", action="store_true", help="explicit one-time retry of failed runs")
+    submit.add_argument("--max-active-jobs", type=int, default=1,
+                        help="refuse to submit if you already have this many Slurm jobs (default 1: one worker at a time); "
+                             "raise it to run several workers, e.g. one per shard, on different GPUs at once")
     status = commands.add_parser("status", help="brief frozen worker status; no coordinator")
     status.add_argument("specs", nargs="*")
     status.add_argument("--runs-root", default="runs")

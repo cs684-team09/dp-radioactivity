@@ -53,6 +53,16 @@ def compatible_control(cfg, control):
 
 
 def evaluate_target(args, label, index, locks):
+    """The untrained student's collection is shared by every worker of a runs root: a worker that finds it being written
+    waits for the writer (generation.acquire) and lets go of its lock as soon as its own base analysis is done,
+    instead of holding it until all targets of this run are evaluated."""
+    if label != "base":
+        return _evaluate_target(args, label, index, locks)
+    with ExitStack() as own:
+        return _evaluate_target(args, label, index, own)
+
+
+def _evaluate_target(args, label, index, locks):
     cfg = json.loads((Path(args.train_run) / "config.json").read_text())
     kwargs = {key: getattr(args, key) for key in GEN_DEFAULTS if key != "n_prompts"}
     gargs = argparse.Namespace(train_run=args.train_run, snapshot="final" if label == "base" else label,
@@ -75,10 +85,7 @@ def evaluate_target(args, label, index, locks):
     if not args.skip_generation:
         generation.generate(gargs, tuple(prepared))
     handle = locks.enter_context((out / ".analysis.lock").open("a"))
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise ValueError(f"another evaluator is writing {out}")
+    generation.acquire(handle, out, generation.BASE_LOCK_WAIT if label == "base" else 0)
     existing_cfg, all_rows = complete_generations(out)
     if existing_cfg["generation_hash"] != gen_cfg["generation_hash"]:
         raise ValueError("saved generations have a different identity")

@@ -25,7 +25,12 @@ distillation, and watermark radioactivity. The direction may drift from the prop
   --retry-round N`, then `generate.py --retry-ids ... --round N [--shard K/S]`). New answers go to
   `<run>/retries_r*.jsonl`, never into `generations.jsonl`; the filter takes each question's first passing answer.
   Re-run the filter after the last round and before training (subsets of an older `train.jsonl` change). The repetition
-  limit is `config.MAX_NGRAM_REPEATS` (5); Yogesh's `experiment-pipeline` branch has its own copy of the rule.
+  limit is `config.MAX_NGRAM_REPEATS` (5); Yogesh's pipeline imports it from `teacher/filter.py`.
+- Core study: `experiments/specs/core4.json` (4 δ × standard/DP ε 8, 3, 1 = 16 students) run by Yogesh's pipeline
+  (`experiments.py` load/expand/submit, `pipeline.py` worker, `evaluate.py`; steps in README "Core study"). Its data
+  must be pinned HF references (`train_10k.jsonl` in each δ repo, `eli5-1.7b-eval`), made by `make_splits.py`: a local
+  path is part of a run's identity, so run ids (and shard assignment) would differ between our accounts.
+  One person runs several workers with `submit --max-active-jobs N` (default 1); check Cook's per-user limits first.
 - The KGW green lists depend on SmolLM2 token ids: score students on their own `token_ids` with `detect.py`/`kgw.py`.
 - Data goes to private Hugging Face dataset repos via `upload.py`, not to git (`runs/` and `data/` are gitignored).
   The old `runs/gen_kgw_*` (360M teacher, Alpaca, old row format) are a pilot only; don't mix them with ELI5 runs.
