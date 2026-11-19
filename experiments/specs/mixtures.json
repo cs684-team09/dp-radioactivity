@@ -1,0 +1,193 @@
+{
+  "name": "mixtures",
+  "student": {
+    "repo_id": "HuggingFaceTB/SmolLM2-360M-Instruct",
+    "revision": "a10cc1512eabd3dde888204e902eca88bddb4951"
+  },
+  "teacher": {
+    "repo_id": "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+    "revision": "31b70e2e869a7173562077fd711b654946d38674"
+  },
+  "datasets": [
+    {
+      "name": "wm-0pct",
+      "fraction": 0,
+      "data": {
+        "path": "../shared-data/mixtures/wm-0pct/train.jsonl"
+      },
+      "watermark": {
+        "algorithm": "kgw",
+        "parameters": {
+          "key": 15485863,
+          "gamma": 0.25,
+          "delta": 2
+        }
+      }
+    },
+    {
+      "name": "wm-25pct",
+      "fraction": 0.25,
+      "data": {
+        "path": "../shared-data/mixtures/wm-25pct/train.jsonl"
+      },
+      "watermark": {
+        "algorithm": "kgw",
+        "parameters": {
+          "key": 15485863,
+          "gamma": 0.25,
+          "delta": 2
+        }
+      }
+    },
+    {
+      "name": "wm-50pct",
+      "fraction": 0.5,
+      "data": {
+        "path": "../shared-data/mixtures/wm-50pct/train.jsonl"
+      },
+      "watermark": {
+        "algorithm": "kgw",
+        "parameters": {
+          "key": 15485863,
+          "gamma": 0.25,
+          "delta": 2
+        }
+      }
+    },
+    {
+      "name": "wm-100pct",
+      "fraction": 1,
+      "data": {
+        "path": "../shared-data/mixtures/wm-100pct/train.jsonl"
+      },
+      "watermark": {
+        "algorithm": "kgw",
+        "parameters": {
+          "key": 15485863,
+          "gamma": 0.25,
+          "delta": 2
+        }
+      }
+    }
+  ],
+  "training_defaults": {
+    "epochs": 2,
+    "micro_batch_size": 2,
+    "batch_size": 32,
+    "max_len": 640,
+    "lora_r": 8,
+    "lora_alpha": 16,
+    "lora_targets": [
+      "q_proj",
+      "v_proj"
+    ]
+  },
+  "training": [
+    {
+      "mode": "standard"
+    },
+    {
+      "mode": "dp",
+      "epsilon": 3
+    }
+  ],
+  "seeds": [
+    0
+  ],
+  "generation": {
+    "prompts": {
+      "path": "../shared-data/evaluation.jsonl"
+    },
+    "batch_size": 2,
+    "n_prompts": 1000,
+    "max_new_tokens": 512,
+    "intermediate_prompts": 1000
+  },
+  "detection": {
+    "budgets": [
+      1000,
+      5000,
+      10000,
+      50000
+    ],
+    "wrong_keys": [
+      42
+    ]
+  },
+  "validation": {
+    "path": "../shared-data/validation.jsonl"
+  },
+  "snapshot_epochs": [
+    1
+  ],
+  "output_repo_prefix": null,
+  "output_repo": "cs684-team09/radioactivity-mixtures-trial-4k",
+  "preparation": {
+    "kind": "paired_teacher_v1",
+    "sources": {
+      "clean": {
+        "data": {
+          "repo_id": "cs684-team09/eli5-1.7b-kgw-delta0",
+          "revision": "38569b727f34e746f02d95df7e209d7a7f9b28cd",
+          "filename": "generations.jsonl"
+        },
+        "config": {
+          "repo_id": "cs684-team09/eli5-1.7b-kgw-delta0",
+          "revision": "38569b727f34e746f02d95df7e209d7a7f9b28cd",
+          "filename": "config.json"
+        },
+        "config_sha256": "fdf7d392ab45dc0295872fdf87c6f79e46fd8dc9247231abdcf352816bc15b3e"
+      },
+      "watermarked": {
+        "data": {
+          "repo_id": "cs684-team09/eli5-1.7b-kgw-delta2",
+          "revision": "1194c536df6630576e88e7301a0bf2f952bd895d",
+          "filename": "generations.jsonl"
+        },
+        "config": {
+          "repo_id": "cs684-team09/eli5-1.7b-kgw-delta2",
+          "revision": "1194c536df6630576e88e7301a0bf2f952bd895d",
+          "filename": "config.json"
+        },
+        "config_sha256": "586fc58fc4e06c6a81cc762bafca43fbdea349f985c2363338ef68a119ea543b"
+      }
+    },
+    "output_dir": "../shared-data",
+    "train_size": 4000,
+    "validation_size": 1000,
+    "evaluation_size": 1000,
+    "seed": 42,
+    "selection": "random",
+    "filters": {
+      "min_answer_tokens": 200,
+      "max_answer_tokens": 512,
+      "require_eos": true,
+      "repetition": true,
+      "list_formatting": true
+    },
+    "watermarks": {
+      "clean": {
+        "algorithm": "kgw",
+        "parameters": {
+          "key": 15485863,
+          "gamma": 0.25,
+          "delta": 0
+        }
+      },
+      "watermarked": {
+        "algorithm": "kgw",
+        "parameters": {
+          "key": 15485863,
+          "gamma": 0.25,
+          "delta": 2
+        }
+      }
+    },
+    "mixture_fractions": [
+      0,
+      0.25,
+      0.5,
+      1
+    ]
+  }
+}
