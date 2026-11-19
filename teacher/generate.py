@@ -68,6 +68,16 @@ def git_commit():
         return "unknown"
 
 
+def load_prompts(path, n):
+    """The first n (question_id, question) pairs of a prep_eli5.py file."""
+    ref = path if isinstance(path, dict) else reference(path)
+    rows, _ = load_jsonl(ref)
+    rows = rows[:n]
+    if len(rows) < n:
+        raise SystemExit(f"{path} has only {len(rows)} questions, asked for {n}")
+    return [(r["question_id"], r["question"]) for r in rows]
+
+
 def load_done_ids(path, key="id"):
     """Ids already in generations.jsonl. Drops a half-written last line left by a killed job."""
     if not path.exists():
