@@ -2,6 +2,8 @@
 import json
 import unittest
 from collections import Counter
+import copy
+from make_splits import SOURCES
 from pathlib import Path
 
 import experiments
@@ -49,7 +51,17 @@ class SplitTests(unittest.TestCase):
 class RecipeTests(unittest.TestCase):
     def runs(self):
         path = ROOT / "experiments/specs/core4.json"
-        return experiments.expand_recipe(json.loads(path.read_text()), base_dir=path.parent)
+        spec = json.loads(path.read_text())
+        self.assertEqual(len(experiments.expand_recipe(spec, base_dir=path.parent)), 4)
+        clean = spec['datasets'][0]
+        spec['datasets'] = []
+        for delta, (repo, revision, _) in SOURCES.items():
+            dataset = copy.deepcopy(clean)
+            dataset['name'] = f'd{delta}'
+            dataset['watermark']['parameters']['delta'] = delta
+            dataset['data'] = {'repo_id': repo, 'revision': revision, 'filename': 'train.jsonl'}
+            spec['datasets'].append(dataset)
+        return experiments.expand_recipe(spec, base_dir=path.parent)
 
     def test_sixteen_runs_four_deltas_by_four_modes_and_account_independent_inputs(self):
         runs = self.runs()
@@ -63,7 +75,7 @@ class RecipeTests(unittest.TestCase):
         for r in runs:  # a local path would put each person's home directory into the run id
             for ref in (r["training"]["data"], r["validation"], r["generation"]["prompts"]):
                 self.assertIn("repo_id", ref, ref)
-            self.assertEqual(r["training"]["data"]["filename"], "train_10k.jsonl")
+            self.assertEqual(r["training"]["data"]["filename"], "train.jsonl")
             self.assertNotIn("preparation", r)
         # sorted by run id, the first four are one mode (dp-eps1), so person k taking shards k, k+4, k+8, k+12 gets one of each
         ids = sorted(r["run_id"] for r in runs)

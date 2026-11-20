@@ -88,7 +88,7 @@ def content_digest(ref, deferred=()):
 def expand_recipe(spec, *, base_dir=".", ready=False):
     """No network calls. ready=True rejects every unresolved HF revision."""
     fields(spec, {"name", "student", "teacher", "datasets", "training_defaults", "training",
-                  "seeds", "generation", "detection", "validation", "snapshot_epochs", "output_repo_prefix", "output_repo", "preparation"},
+                  "seeds", "generation", "detection", "validation", "snapshot_epochs", "output_repo_prefix", "output_repo", "results_repo", "preparation"},
            "recipe", ("name", "student", "teacher", "datasets", "training", "seeds", "generation"))
     if not isinstance(spec["name"], str) or not re.fullmatch(r"[A-Za-z0-9_-]+", spec["name"]):
         raise ValueError("name must contain only letters, digits, underscores, and hyphens")
@@ -205,6 +205,11 @@ def expand_recipe(spec, *, base_dir=".", ready=False):
     validation = data_ref(spec["validation"], base, ready, deferred) if spec.get("validation") else None
     output_prefix = spec.get("output_repo_prefix")
     output_repo = spec.get("output_repo")
+    results_repo = spec.get("results_repo")
+    if results_repo is not None and (not isinstance(results_repo, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", results_repo)):
+        raise ValueError("results_repo must be namespace/repository")
+    if results_repo and (output_repo or output_prefix):
+        raise ValueError("results_repo cannot be combined with legacy publication settings")
     if output_repo is not None and (not isinstance(output_repo, str)
                                     or not re.fullmatch(r"[\w.-]+/[\w.-]+", output_repo)):
         raise ValueError("output_repo must be namespace/repository")
@@ -245,6 +250,7 @@ def expand_recipe(spec, *, base_dir=".", ready=False):
                      "detection_hash": dh, "detection": det,
                      "validation": validation, "snapshot_epochs": snapshots,
                      "output_repo": f"{output_prefix}-{run_id}" if output_prefix else None,
+                     **({"results_repo": results_repo} if results_repo else {}),
                      **({"experiment_repo": output_repo} if output_repo else {}),
                      **({"preparation": preparation} if preparation else {})})
     return sorted(runs, key=lambda r: r["label"])
@@ -473,6 +479,10 @@ def status_work(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    from study_data import add_prepare_parser
+    from study_results import add_aggregate_parser
+    add_prepare_parser(commands)
+    add_aggregate_parser(commands)
     load = commands.add_parser("load", help="download pinned inputs only; no corpus parsing or model/tokenizer execution")
     load.add_argument("spec", help="source recipe; all experiment choices come from this JSON and --set")
     load.add_argument("--out", help="write an immutable resolved recipe with exact HF revisions")
@@ -501,18 +511,43 @@ def main(argv=None):
     submit.add_argument("--max-active-jobs", type=int, default=1,
                         help="refuse to submit if you already have this many Slurm jobs (default 1: one worker at a time); "
                              "raise it to run several workers, e.g. one per shard, on different GPUs at once")
+    submit.add_argument("--parallel", action="store_true", help="submit one independent one-GPU worker per selected configuration")
     status = commands.add_parser("status", help="brief frozen worker status; no coordinator")
     status.add_argument("specs", nargs="*")
     status.add_argument("--runs-root", default="runs")
     status.add_argument("--slurm", action="store_true")
     args = parser.parse_args(argv)
     try:
+        if args.command == "prepare":
+            from study_data import submit_preparation
+            return submit_preparation(args)
+        if args.command == "aggregate":
+            from study_results import aggregate_remote
+            return aggregate_remote(args)
         if args.command == "load":
             if os.environ.get("SLURM_JOB_ID"):
                 raise ValueError("run download-only load on the login node before submission, not inside a compute job")
             from prepare_data import load_recipe
             return load_recipe(args.spec, args.out, args.overrides)
         if args.command == "submit":
+            if args.parallel:
+                if args.run_id or args.num_shards != 1 or args.shard_index != 0:
+                    raise ValueError("--parallel selects configurations itself; omit run-id and shard options")
+                plans = []
+                for filename in args.specs:
+                    path = Path(filename).resolve()
+                    plans += expand_recipe(json.loads(path.read_text()), base_dir=path.parent, ready=not args.dry_run)
+                ids = sorted({p["run_id"] for p in plans if args.seed is None or p["training"]["seed"] == args.seed})
+                if not ids:
+                    raise ValueError("selection matches no runs")
+                if not args.dry_run and len(ids) > args.max_active_jobs:
+                    raise ValueError(f"--parallel needs room for {len(ids)} jobs; set --max-active-jobs accordingly")
+                receipts = []
+                for run_id in ids:
+                    selected = copy.copy(args)
+                    selected.run_id = run_id
+                    receipts.append(submit_work(selected))
+                return receipts
             return submit_work(args)
         if args.command == "status":
             return status_work(args)

@@ -26,11 +26,19 @@ distillation, and watermark radioactivity. The direction may drift from the prop
   `<run>/retries_r*.jsonl`, never into `generations.jsonl`; the filter takes each question's first passing answer.
   Re-run the filter after the last round and before training (subsets of an older `train.jsonl` change). The repetition
   limit is `config.MAX_NGRAM_REPEATS` (5); Yogesh's pipeline imports it from `teacher/filter.py`.
-- Core study: `experiments/specs/core4.json` (4 δ × standard/DP ε 8, 3, 1 = 16 students) run by Yogesh's pipeline
-  (`experiments.py` load/expand/submit, `pipeline.py` worker, `evaluate.py`; steps in README "Core study"). Its data
-  must be pinned HF references (`train_10k.jsonl` in each δ repo, `eli5-1.7b-eval`), made by `make_splits.py`: a local
-  path is part of a run's identity, so run ids (and shard assignment) would differ between our accounts.
-  One person runs several workers with `submit --max-active-jobs N` (default 1); check Cook's per-user limits first.
+- Core study: `experiments/specs/core4.json` now selects one delta (currently 2) and four training settings.
+  Each teammate edits their own dataset entry for delta 0, 1, 2, or 4; see README for matching pinned raw inputs.
+  `experiments.py prepare` downloads pinned filtered `train.jsonl`/configs and submits a CPU-only split/publication
+  job; when no evaluation input is supplied it caches the original ELI5 pair/train parquet shards and recreates the
+  established held-out set in that CPU job, verifying its checksum and disjointness before publication. Its output
+  recipe pins prepared training, disjoint clean validation and held-out questions in a private HF dataset.
+  Then run load/expand/submit. `submit --parallel --max-active-jobs 4` creates four independent one-GPU workers;
+  omit parallel for sequential execution. Check Cook per-user limits first. Generic shard flags remain compatible.
+  `results_repo` publishes each completed configuration into `students/<run-id>` in one private HF model repo,
+  including recovery checkpoints. `experiments.py aggregate` explicitly fetches a pinned HF revision and combines
+  completed configurations across teammates; run this via `cluster/tasks.sbatch`, with optional `--publish`.
+  Upload failures preserve local artifacts and pending retry commands. Never mix source revisions or independently
+  chosen hyperparameters in one result repo. See README for the normal and upload-only continuation behavior.
 - The KGW green lists depend on SmolLM2 token ids: score students on their own `token_ids` with `detect.py`/`kgw.py`.
 - Data goes to private Hugging Face dataset repos via `upload.py`, not to git (`runs/` and `data/` are gitignored).
   The old `runs/gen_kgw_*` (360M teacher, Alpaca, old row format) are a pilot only; don't mix them with ELI5 runs.

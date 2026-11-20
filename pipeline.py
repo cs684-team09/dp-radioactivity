@@ -297,13 +297,19 @@ def evaluation_complete(run, plan, snapshot_epochs):
     return targets <= found
 
 
-def upload_complete(run, repo):
+def upload_complete(run, repo, *, configuration=False):
     receipt = read_json(Path(run) / "upload_receipts.json", {}).get(repo)
     current = read_json(Path(run) / "upload_receipt.json")
     if current and current.get("repo") == repo:
         receipt = current
     if not repo or not receipt or receipt.get("repo") != repo or not receipt.get("commit_oid") or not receipt.get("private"):
         return False
+    if configuration:
+        from study_results import configuration_files
+        from upload import stopped_writers
+        with stopped_writers(run):
+            _, manifest = configuration_files(run, repo)
+        return receipt.get("publication") == "configuration" and receipt["artifact_hash"] == manifest["artifact_hash"]
     from upload import upload_plan, stopped_writers
     import hashlib
     with stopped_writers(run):
@@ -331,6 +337,8 @@ def stage_commands(work, entry, worker):
                          "--manifest", str(manifest_path(worker, plan)), "--snapshots", "all"]))
     for repo in sorted({p["output_repo"] for p in entry["plans"] if p.get("output_repo")}):
         commands.append(("upload:" + repo, [sys.executable, "upload.py", str(run), "--repo", repo]))
+    for repo in sorted({p["results_repo"] for p in entry["plans"] if p.get("results_repo")}):
+        commands.append(("upload:" + repo, [sys.executable, "upload.py", str(run), "--repo", repo, "--configuration"]))
     return commands
 
 
@@ -360,7 +368,7 @@ def run_child(command, stop, *, cwd=ROOT, grace=540):
             child.wait()
             raise RuntimeError("child exceeded checkpoint grace; no automatic continuation; inspect recovery artifacts")
         time.sleep(.1)
-    if stop.requested and child.returncode in (0, -signal.SIGTERM):
+    if stop.requested and (child.returncode in (0, -signal.SIGTERM) or Path(command[1]).name == "upload.py"):
         raise Interrupted("time-limit warning: child exited and released its locks")
     if child.returncode:
         raise RuntimeError(f"stage exit {child.returncode}: {command}")
@@ -452,7 +460,7 @@ def run_pipeline(work, worklist, stop, *, retry_failed=False, uploads_only=False
                         plan = next(p for p in entry["plans"] if canonical_hash(p).startswith(operation.split(":")[1]))
                         complete = evaluation_complete(run, plan, entry["snapshot_epochs"])
                     else:
-                        complete = upload_complete(run, operation.split(":", 1)[1])
+                        complete = upload_complete(run, operation.split(":", 1)[1], **({"configuration": True} if "--configuration" in command else {}))
                     if complete:
                         continue
                     if uploads_only and not operation.startswith("upload:"):
@@ -483,10 +491,11 @@ def run_pipeline(work, worklist, stop, *, retry_failed=False, uploads_only=False
                         raise ValueError("training exited without a complete adapter/DONE")
                     if operation.startswith("evaluate:") and not evaluation_complete(run, plan, entry["snapshot_epochs"]):
                         raise ValueError("evaluation exited without the requested complete artifacts")
-                repos = {p["output_repo"] for p in entry["plans"] if p.get("output_repo")}
-                missing = [repo for repo in sorted(repos) if not upload_complete(run, repo)]
+                shared = {p["results_repo"] for p in entry["plans"] if p.get("results_repo")}
+                repos = {p["output_repo"] for p in entry["plans"] if p.get("output_repo")} | shared
+                missing = [repo for repo in sorted(repos) if not upload_complete(run, repo, **({"configuration": True} if repo in shared else {}))]
                 item["state"] = "fully_complete" if repos and not missing else "upload_pending" if repos else "compute_complete"
-                item["pending_uploads"] = [shlex.join(["python", "upload.py", str(run), "--repo", repo]) for repo in missing]
+                item["pending_uploads"] = [shlex.join(["python", "upload.py", str(run), "--repo", repo] + (["--configuration"] if repo in shared else [])) for repo in missing]
                 if not repos:
                     item.update(publication="not_requested", last_error=None)
         except Interrupted:
@@ -624,6 +633,17 @@ def main(argv=None):
                 print("Stopped without a time-limit warning; no automatic continuation", flush=True)
                 return 75  # scancel/SIGTERM must never resurrect a canceled job.
             if progress_digest(work) == before:
+                if str(state.get("operation", "")).startswith("upload:"):
+                    # A network-only interruption must not create an endless GPU requeue chain.
+                    entry = next(e for e in work["entries"] if e["run_id"] == state["current_run"])
+                    command = next(command for operation, command in stage_commands(work, entry, worker)
+                                   if operation == state["operation"])
+                    state.update(state="upload_pending", pending_uploads=[shlex.join(command)])
+                    state.setdefault("runs", {}).setdefault(entry["training_hash"], {}).update(
+                        state="upload_pending", pending_uploads=[shlex.join(command)])
+                    atomic_json(worker / "status.json", state)
+                    print(f"Upload interrupted; compute is preserved. Retry: {shlex.join(command)}", flush=True)
+                    return 75
                 state.update(state="failed", last_error="time limit without durable progress; inspect checkpoint/batch duration before manual retry")
                 atomic_json(worker / "status.json", state)
                 raise ValueError(state["last_error"])

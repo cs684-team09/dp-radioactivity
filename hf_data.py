@@ -71,7 +71,7 @@ def sibling(ref, filename):
     ref = validate_reference(ref)
     if "path" in ref:
         return {"path": str(Path(ref["path"]).parent / filename)}
-    return validate_reference({**ref, "filename": filename})
+    return validate_reference({**ref, "filename": str(PurePosixPath(ref["filename"]).parent / filename)})
 
 
 def resolve_file(ref, *, offline=None):

@@ -1,7 +1,7 @@
 """Upload a finished run folder to a Hugging Face repo (private unless --public).
 
 Needs a token with write access: run `hf auth login` once on the machine you upload from (or set HF_TOKEN).
-Run it where there is internet (the Cook login node or the laptop), not inside a job.
+Run it where there is internet; configuration publication may run inside a Cook worker.
 Re-running skips unchanged artifacts when the recorded commit is still the remote head.
 A teacher run (teacher/generate.py) goes to a dataset repo; load the answers with `datasets.load_dataset(repo)`.
 --partial uploads a run that is still generating (teacher/generate.sbatch does this at the end of every job).
@@ -243,6 +243,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("run_dir", help="training run, or the students/runs root with --experiment")
     p.add_argument("--experiment", action="store_true", help="upload a complete frozen experiment to one private model repo, including recovery checkpoints")
+    p.add_argument("--configuration", action="store_true", help="publish this completed configuration under students/<run-id> in one shared private experiment repo, including recovery checkpoints")
     p.add_argument("--work-list", help="frozen worklist.json; with --experiment, inferred only if exactly one exists")
     p.add_argument("--repo", required=True, help="e.g. cs684-team09/eli5-1.7b-kgw-delta2 (teacher run), "
                                                  "cs684-team09/student-d2-eps3 (student run)")
@@ -253,6 +254,18 @@ def main(argv=None):
                         "so a stale local generations.jsonl or train.jsonl can't overwrite newer ones")
     p.add_argument("--dry-run", action="store_true", help="validate and list artifacts without network access")
     args = p.parse_args(argv)
+
+    if args.configuration:
+        if args.experiment or args.partial or args.public or args.work_list or args.retries_only:
+            p.error("--configuration requires completed private student artifacts and cannot be combined with other upload modes")
+        from study_results import upload_configuration
+        def terminate_configuration(signum, frame):
+            raise InterruptedError("configuration upload interrupted; retry the same command; local artifacts are preserved")
+        previous = signal.signal(signal.SIGTERM, terminate_configuration)
+        try:
+            return upload_configuration(args.run_dir, args.repo, dry_run=args.dry_run)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
 
     if args.experiment:
         if args.partial or args.public:

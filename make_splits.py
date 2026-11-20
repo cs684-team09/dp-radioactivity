@@ -53,10 +53,16 @@ def build_splits(train_bytes, eval_bytes, n_train=N_TRAIN, n_validation=N_VALIDA
     lines = {d: b.splitlines(keepends=True) for d, b in train_bytes.items()}
     rows = {d: [json.loads(line) for line in ls] for d, ls in lines.items()}
     ids = {d: [r["question_id"] for r in rs] for d, rs in rows.items()}
+    if 0 not in ids or n_train <= 0 or n_validation <= 0:
+        raise ValueError("clean delta 0 and positive training/validation sizes are required")
     first = min(ids)
     for d in ids:
+        if len(set(ids[d])) != len(ids[d]):
+            raise ValueError(f"duplicate question IDs in delta {d}")
         if ids[d] != ids[first]:
             raise SystemExit(f"delta {d} has different questions or a different order than delta {first}")
+        if [r["question"] for r in rows[d]] != [r["question"] for r in rows[first]]:
+            raise ValueError(f"question text differs for matching IDs in delta {d}")
     if len(ids[first]) < n_train + n_validation:
         raise SystemExit(f"only {len(ids[first])} shared questions, need {n_train} + {n_validation}")
     out = {f"d{d}/train_10k.jsonl": b"".join(ls[:n_train]) for d, ls in lines.items()}

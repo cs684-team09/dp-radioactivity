@@ -10,48 +10,192 @@ The repository includes teacher generation, student training, watermark evaluati
 pipeline. Experiment choices belong in JSON recipes or command-line overrides; Python does not select a special
 experiment profile.
 
-## Core study on the ELI5 data: 16 students (`experiments/specs/core4.json`)
+## Core study: one delta per teammate, four configurations each
 
-The main experiment: the 360M student fine-tuned on the teacher's answers at δ = 0, 1, 2, 4, each with standard
-training and DP-SGD at ε = 8, 3, 1. That is 4 × 4 = **16 trainings**, one seed, 2 epochs, LoRA r = 8. Each student
-trains on the first 10,000 questions of the shared 11,186 (`train_10k.jsonl`, the same 10,000 questions for every δ),
-validates on 1,000 other clean answers and is evaluated on the 1,000 held-out questions (z-test at 1k/5k/10k/50k tokens,
-wrong-key null, at epoch 1 on 128 questions and at the end on all 1,000; the untrained student is evaluated once and shared).
+`experiments/specs/core4.json` now contains **one dataset (currently delta 2)**. It expands to standard training
+and DP epsilon 8, 3, 1: four configurations. Keep the epochs, generation and evaluation settings the same for
+all teammates. Each person edits their own copy of the one dataset entry. No team shard numbers are needed.
+The original full matrix is four such recipes, one each for delta 0, 1, 2, 4 (16 trained configurations).
 
-**Where the data is** (all private, in the `cs684-team09` org): the four `eli5-1.7b-kgw-delta{0,1,2,4}` datasets
-(each has `train.jsonl` = 11,186 questions, plus `train_10k.jsonl`) and `eli5-1.7b-eval` (`validation.jsonl`,
-`eval_heldout.jsonl`). `core4.json` pins them by commit. `make_splits.py` makes and (once, by one person) uploads the
-extra files from the pinned `train.jsonl` commits; it checks their md5, that the four sets have identical questions,
-and that train, validation and held-out questions do not overlap.
+Choose the matching dataset name, watermark `parameters.delta`, and `data.repo_id`/`data.revision` together:
+
+| Delta | Dataset name | Raw filtered HF dataset | Pinned raw revision |
+| --- | --- | --- | --- |
+| 0 | clean | cs684-team09/eli5-1.7b-kgw-delta0 | cc49744ea38d27346ae91a6d31b853b1de783141 |
+| 1 | kgw-d1 | cs684-team09/eli5-1.7b-kgw-delta1 | 459cea4ef94dac19f73e83be4abd6bc57b3961bd |
+| 2 | kgw-d2 | cs684-team09/eli5-1.7b-kgw-delta2 | 6d4d9e090d664d8dd3a94898be9edc61ea7cadf3 |
+| 4 | kgw-d4 | cs684-team09/eli5-1.7b-kgw-delta4 | e123492768de85a64854f298638f62da54515352 |
+
+Use `filename: "train.jsonl"`. These are **already filtered, aligned teacher answers**, rather than the raw
+`generations.jsonl`. Do not train on the entire file and then reuse its final rows for validation.
+
+All four teammates use the same `results_repo`, currently `cs684-team09/eli5-kgw-dp-students-360m-n10k-e2-s0`, a **private model repo**.
+Choose a new results repo for a distinct study so its completed configurations are not mixed with another study.
+The results name describes ELI5, KGW watermark inheritance under DP, the 360M student, 10,000 training examples,
+two epochs and training seed 0. It covers all teammates' deltas and all four training settings. Change the name
+if those study settings change. The prepared-data name records the 1.7B teacher and the 10k/1k/1k splits;
+those same inputs can be reused across different student training settings.
+
+`output_repo` and `output_repo_prefix` stay null. The new `results_repo` publishes each completed configuration
+into its own folder in the shared repo, rather than creating a repo per configuration.
+
+### 1. Prepare data using a CPU batch job
+
+The former manual `make_splits.py` procedure is now integrated as `experiments.py prepare`.
+It downloads the four pinned filtered `train.jsonl` sources and their small `config.json` files on the login node.
+With no evaluation input supplied, it also resolves the original `sentence-transformers/eli5` dataset to an exact
+HF commit and caches its `pair/train` parquet shards. No corpus is parsed on the login node.
+It then submits a CPU-only Slurm job to check alignment/checksums and create:
+
+- First 10,000 matched questions per delta for training.
+- Next 1,000 clean delta-0 answers for validation (disjoint from training).
+- The established 1,000 held-out questions, selected using the same deterministic `prep_eli5.py` logic and verified
+  against their established checksum. It creates these automatically when no existing evaluation input is supplied.
+
+The source contains 11,186 matched rows; the remaining 186 rows are unused by the default split.
+`--train-size` and `--validation-size` control the split sizes. A tokenizer/model is not run during this preparation.
+The compute job publishes the splits and teacher metadata into a private **dataset repo**, then writes a recipe
+with their exact HF commit. No source teacher dataset is modified. The prepared-data repo contains all four deltas and can be reused by the team. Coordinate one preparation/publication
+when sharing this destination, then reuse its pinned references; use a different repo for different split sizes. Retain `prepared-data/` locally if publication fails.
+
+On the login node, after loading the documented Cook module/venv and authenticating to HF:
 
 ```bash
-# Once, by one person: make and upload the split files, then paste the printed commits into core4.json and push it.
-python make_splits.py --upload
+# Edit core4.json to contain your assigned delta first.
+# The data repository name records the teacher and split sizes.
+HF_HUB_OFFLINE=0 python experiments.py prepare experiments/specs/core4.json \
+  --out runs/core4/prepared.json \
+  --data-repo cs684-team09/eli5-smollm2-1.7b-kgw-train10k-val1k-eval1k
+```
 
-# Every person, on the Cook login node (module + venv as in "Running on Cook"; `hf auth login` once):
-git pull                              # everyone must run the same commit: a worker refuses to resume if code changed
-HF_HUB_OFFLINE=0 python experiments.py load experiments/specs/core4.json --out runs/core4/spec.json   # download only
-python experiments.py expand runs/core4/spec.json                      # must print 16 training runs
-python -m cluster.smoke submit --directory runs/cook-smoke --continuation requeue   # per person and per commit;
-                                                                       # wait for runs/cook-smoke/cook-proof.json "passed"
+No separate `prep_eli5.py` command is needed. The CPU job creates its held-out file under
+`evaluation-source/eval_heldout.jsonl`, beside the prepared recipe, and retains a selection log there. It does not
+write the unused question pool. Pinned source revision, shard names and selection seed are recorded in the split
+manifest. The CPU environment needs the `datasets` package (including its parquet support), as the original
+`prep_eli5.py` did; install it in the personal venv if the Cook module does not supply it.
 
-# One worker (one GPU) per shard. The 16 shards are sorted by run id, so the 4 runs of one mode (e.g. all dp-eps1)
-# are shards 0-3, the next mode 4-7, and so on. Person k (0-3) takes shards k, k+4, k+8, k+12: one run of each mode.
-for i in 0 4 8 12; do      # person 0; person 1: 1 5 9 13; person 2: 2 6 10 14; person 3: 3 7 11 15
-  python experiments.py submit runs/core4/spec.json --runs-root runs/core4/students --num-shards 16 --shard-index $i \
-      --max-active-jobs 4 --cook-proof runs/cook-smoke/cook-proof.json --dry-run     # drop --dry-run to submit
-done
+Optional reuse: add `--eval-heldout data/eli5/eval_heldout.jsonl` for an existing local file, or
+`--eval-repo OWNER/DATASET --eval-revision EXACT_COMMIT_OR_EXPLICIT_BRANCH --eval-filename eval_heldout.jsonl`
+for an existing HF file. A real evaluation reference already in the recipe is reused automatically. The template's
+`REPLACE_EVAL_COMMIT` triggers automatic creation instead; the final recipe receives actual prepared HF references.
+Every route must pass the established checksum and training/validation/evaluation overlap checks before publication.
+Explicit missing inputs fail rather than silently switching to different data. On retry, a completed generated file is
+reused and checked again. Existing immutable preparation requests still require a new output directory if their settings change.
+`--dry-run` prints the CPU job command without downloads, files, or submission.
+
+Wait for the preparation job to finish and `runs/core4/prepared.json` to exist:
+
+```bash
+squeue -u "$(id -un)"
+# Read the preparation log; interrupted/failed preparation can be retried in a CPU allocation:
+# sbatch cluster/tasks.sbatch python study_data.py --request runs/core4/prepared.prepare.json
+```
+
+### 2. Load and expand
+
+```bash
+HF_HUB_OFFLINE=0 python experiments.py load runs/core4/prepared.json --out runs/core4/spec.json
+python experiments.py expand runs/core4/spec.json --validate-inputs
+```
+
+This downloads the actual prepared files and model caches. Expansion must print **four** training runs.
+To reuse already published prepared inputs, put their exact references into your recipe and start with `load`;
+preparation need not be repeated. `make_splits.py` remains available as a direct legacy CLI.
+
+### 3. Submit your four configurations
+
+First obtain a passed smoke proof for your account and the current code:
+
+```bash
+python -m cluster.smoke submit --directory runs/cook-smoke --continuation requeue
+# Wait for runs/cook-smoke/cook-proof.json to say "passed" before submitting experiments.
+```
+
+For **one GPU**, omit `--parallel`: one worker trains and evaluates all four configurations sequentially.
+For **four independent one-GPU jobs**, use:
+
+```bash
+python experiments.py submit runs/core4/spec.json \
+  --runs-root runs/core4/students \
+  --parallel --max-active-jobs 4 \
+  --cook-proof runs/cook-smoke/cook-proof.json --dry-run
+# Inspect, then repeat without --dry-run to submit.
 python experiments.py status runs/core4/spec.json --runs-root runs/core4/students --slurm
 ```
 
-`--max-active-jobs` (default 1, Yogesh's one-worker-per-person rule) is how one person runs 4 workers at once; check
-`squeue -u "$USER"` and the Cook guide first, since the cluster may cap your GPUs. Results stay on Cook in
-`runs/core4/students/` (nothing is uploaded: `output_repo` is null). When your workers finish, make your CSV with
-`python aggregate.py experiments/specs/core4.json --runs-root runs/core4/students --out summary_<name>.csv`
-(runs of the other people show up as missing) and copy the CSVs to the laptop with `rsync` (no checkpoints).
-Workers that share a runs root share the untrained-student evaluation: the first to need it writes it and the others
-wait for it (up to 4 h), then reuse it. Open points: GPU memory and run times are not measured yet (training micro-batch 2,
-evaluation batch 8); the older `core`/`mechanisms`/`mixtures`/`paired` recipes below still use the first-pilot pins (δ 0 vs 2).
+Each worker independently checkpoints and uses the smoke-tested continuation when its early time warning arrives.
+Slurm chooses GPU/node placement; pending jobs count toward `--max-active-jobs`. Check actual account limits first.
+The generic shard flags remain for backward compatibility, but this workflow needs no manual assignment numbers.
+
+### 4. Per-configuration HF publication and interruption recovery
+
+After **training and all requested evaluations for one configuration** finish, its worker attempts publication immediately.
+It uploads the final LoRA adapter, evaluated snapshots, training metrics, training config/DONE, complete answers,
+evaluation summaries/index, and available `ckpt.pt`, `ckpt_prev.pt`, `checkpoint_info.json` recovery artifacts.
+Large recovery files are streamed. Workers' Slurm logs, caches, lock files and unfinished artifacts are excluded.
+Local artifacts remain on Cook.
+
+```text
+cs684-team09/eli5-kgw-dp-students-360m-n10k-e2-s0 (private HF model repo)
+├── students/
+│   ├── <configuration-run-id>/
+│   │   ├── config.json, DONE, training_metrics.jsonl
+│   │   ├── ckpt.pt, ckpt_prev.pt, checkpoint_info.json
+│   │   ├── adapter/
+│   │   ├── snapshots/epoch-1/
+│   │   ├── evaluations/                 # portable complete answers and summaries, including base
+│   │   ├── evaluation_index.json
+│   │   ├── README.md
+│   │   └── publication.json            # atomic completion manifest with file hashes
+│   └── <other-configuration-run-id>/
+└── aggregates/<aggregation-id>/         # added only by the explicit aggregate --publish step
+    ├── summary.csv
+    └── aggregation.json
+```
+
+Teammates commit disjoint configuration folders. Optimistic parent-commit conflicts are retried a bounded number of times.
+HF exposes the artifacts and `publication.json` together in a commit. If a job is stopped during transfer,
+no successful local receipt is written; retrying checks the remote manifest first. If the commit succeeded but the
+process died before saving its receipt, retry restores the receipt without uploading unchanged artifacts again.
+The local receipt is `upload_receipt.json`; status can report `upload_pending` with an exact retry command.
+
+A normal time-warning continuation retries the upload when the worker resumes. Network failures do not trigger
+unlimited GPU retries. If an allocation spends its time only uploading without durable progress, it stops with
+`upload_pending`; retry the indicated command in a CPU allocation (no retraining):
+
+```bash
+sbatch cluster/tasks.sbatch python upload.py runs/core4/students/ACTUAL_RUN_ID \
+  --repo cs684-team09/eli5-kgw-dp-students-360m-n10k-e2-s0 --configuration
+```
+
+This retry also works after a hard kill or manual cancellation. Inspect `sacct`/logs after an abrupt kill;
+a stale running/interrupted status is not proof that publication succeeded. `publication.json` and a local receipt
+record successful publication. Other workers continue independently. Private destinations require write access
+for all teammates. Cook GPU memory and four-worker performance still require opt-in testing.
+
+### 5. Aggregate manually after the required configurations have published
+
+One person submits a CPU-only aggregation job, even when the files were produced under different Cook accounts:
+
+```bash
+sbatch --output=runs/core4/aggregate-%j.out cluster/tasks.sbatch \
+  python experiments.py aggregate \
+  --repo cs684-team09/eli5-kgw-dp-students-360m-n10k-e2-s0 \
+  --expected-count 16 --out runs/core4/aggregate --publish
+```
+
+Use `--expected-count 4` for a separate repo containing only one teammate's four configurations.
+The command resolves `--revision main` once to an exact commit, downloads completed evaluation artifacts
+**without checkpoint/adapter weights**, verifies publication hashes, and runs the existing aggregation calculations.
+It also downloads full answers needed for strict verification. It refuses the wrong configuration count or invalid/missing
+evaluations. For stronger completeness checks, add `--specs` followed by all four teammates' resolved recipe paths;
+then the published training identities must match exactly, rather than just the count.
+
+The local `aggregation.json` records the source HF commit, training identities, and CSV digest.
+`--publish` uploads the CSV/provenance into `aggregates/<aggregation-id>/` in the same private model repo.
+Omit it for local output only. For a laptop, use the same command directly with `--local` (without `sbatch`).
+Re-run after interruption; no training is launched by aggregation. Capability evaluation remains unconfigured;
+reference NLL and answer diagnostics do not establish retained task capability.
 
 ## Load, expand, and run any recipe
 

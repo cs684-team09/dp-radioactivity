@@ -12,8 +12,6 @@ import random
 import re
 from pathlib import Path
 
-from datasets import load_dataset
-
 from config import SEED
 
 N_HELDOUT = 1000
@@ -26,14 +24,10 @@ def normalize(q):
     return " ".join(re.sub(r"[^\w\s]", " ", q.lower()).split())
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--out-dir", default="data/eli5")
-    args = p.parse_args()
-
-    ds = load_dataset("sentence-transformers/eli5", "pair", split="train")
-    log = {"source": "sentence-transformers/eli5 pair train", "rows": len(ds), "seed": SEED}
-    rows = [(i, q.strip()) for i, q in enumerate(ds["question"])]
+def question_sets(questions):
+    """The original deterministic selection, shared by the CLI and pipeline."""
+    log = {"source": "sentence-transformers/eli5 pair train", "rows": len(questions), "seed": SEED}
+    rows = [(i, q.strip()) for i, q in enumerate(questions)]
 
     n = len(rows)
     rows = [(i, q) for i, q in rows if not URL.search(q)]
@@ -48,13 +42,47 @@ def main():
     log["removed_duplicate"], rows = n - len(unique), unique
 
     random.Random(SEED).shuffle(rows)
-    out = Path(args.out_dir)
+    parts = {"eval_heldout": rows[:N_HELDOUT], "pool": rows[N_HELDOUT:]}
+    log.update({name: len(part) for name, part in parts.items()})
+    return parts, log
+
+
+def write_sets(questions, out_dir, *, heldout_only=False, source=None):
+    parts, log = question_sets(questions)
+    if len(parts["eval_heldout"]) != N_HELDOUT:
+        raise ValueError(f"need {N_HELDOUT} eligible held-out questions")
+    if source is not None:
+        log["pinned_source"] = source
+    out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    for name, part in [("eval_heldout", rows[:N_HELDOUT]), ("pool", rows[N_HELDOUT:])]:
-        (out / f"{name}.jsonl").write_text("".join(json.dumps({"question_id": i, "question": q}) + "\n"
-                                                   for i, q in part))
-        log[name] = len(part)
-    (out / "prep_log.json").write_text(json.dumps(log, indent=2) + "\n")
+    def atomic_text(name, text):
+        path = out / name
+        temp = path.with_suffix(path.suffix + ".tmp")
+        temp.write_text(text, encoding="utf-8")
+        temp.replace(path)
+    for name, part in parts.items():
+        if heldout_only and name != "eval_heldout":
+            continue
+        atomic_text(f"{name}.jsonl", "".join(json.dumps({"question_id": i, "question": q}) + "\n"
+                                            for i, q in part))
+    atomic_text("prep_log.json", json.dumps(log, indent=2) + "\n")
+    return out / "eval_heldout.jsonl", log
+
+
+def generate_heldout(parquet_files, out_dir, source):
+    """CPU-only preparation from already downloaded, pinned HF parquet shards."""
+    from datasets import load_dataset
+    ds = load_dataset("parquet", data_files=list(parquet_files), split="train")
+    return write_sets(ds["question"], out_dir, heldout_only=True, source=source)[0]
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--out-dir", default="data/eli5")
+    args = p.parse_args()
+    from datasets import load_dataset
+    ds = load_dataset("sentence-transformers/eli5", "pair", split="train")
+    _, log = write_sets(ds["question"], args.out_dir)
     print(json.dumps(log, indent=2))
 
 
