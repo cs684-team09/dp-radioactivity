@@ -125,7 +125,7 @@ def aggregate_remote(args):
     # Includes complete answers for existing strict provenance verification; excludes all model weights.
     snapshot = Path(snapshot_download(args.repo, repo_type='model', revision=info.sha,
                          allow_patterns=['students/*/publication.json', 'students/*/config.json',
-                                         'students/*/DONE', 'students/*/evaluation_index.json',
+                                         'students/*/DONE', 'students/*/evaluation_index.json', 'students/*/teacher_detection.json',
                                          'students/*/evaluations/**']))
     runs = []
     hashes = set()
@@ -139,7 +139,7 @@ def aggregate_remote(args):
             path = marker.parent / name
             if not path.resolve().is_relative_to(marker.parent.resolve()):
                 raise ValueError('unsafe artifact path')
-            required = name in {'config.json', 'DONE', 'evaluation_index.json'} or name.startswith('evaluations/')
+            required = name in {'config.json', 'DONE', 'evaluation_index.json', 'teacher_detection.json'} or name.startswith('evaluations/')
             if required and (not path.is_file() or sha(path) != digest):
                 raise ValueError(f'published evaluation artifact missing or corrupt: {path}')
         if read_json(marker.parent / 'config.json')['training_hash'] != manifest['training_hash']:

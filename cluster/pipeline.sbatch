@@ -8,7 +8,7 @@
 #SBATCH --mem=24G
 #SBATCH --time=01:25:00
 #SBATCH --signal=B:USR1@600
-#SBATCH --exclude=cook033
+#SBATCH --exclude=cook033,cook034
 #SBATCH --output=logs/%x-%j.out
 
 set -eo pipefail

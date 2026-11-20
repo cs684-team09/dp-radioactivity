@@ -7,7 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from experiments import canonical_hash, expand_recipe
-from hf_data import complete_generations
+from hf_data import complete_generations, teacher_detection_result
 
 
 def local_path(run, value):
@@ -18,6 +18,7 @@ def local_path(run, value):
 def collect_run(run):
     run = Path(run)
     cfg = json.loads((run / "config.json").read_text())
+    teacher_report = teacher_detection_result(run, cfg)
     index_path = run / "evaluation_index.json"
     if not index_path.exists():
         missing = [{"record_type": "missing", "status": "missing_evaluation", "run_dir": str(run),
@@ -88,6 +89,14 @@ def collect_run(run):
                               "_collection_sha": summary["evaluation_input"]["selected_answers_sha256"]}
                     fpr = next(c for c in summary["empirical_false_positives"] if c["budget"] == curve["budget"])
                     record.update(clean_control_count=fpr["n_control_collections"], empirical_false_positive_fraction=fpr["fraction_detected"])
+                    record["teacher_detection_status"] = "not_recorded"
+                    if teacher_report:
+                        teacher_key = next((k for k in teacher_report["evidence"]["keys"] if k["key_role"] == key["key_role"] and k["key"] == key["key"]), None)
+                        teacher_curve = next((c for c in teacher_key["curves"] if c["budget"] == curve["budget"]), None) if teacher_key else None
+                        if teacher_curve:
+                            record.update(teacher_detection_status=teacher_curve["status"], teacher_z=teacher_curve["z"],
+                                          teacher_detected=teacher_curve["detected"], teacher_eligible_events=teacher_curve["eligible_events"],
+                                          teacher_training_sha256=teacher_report["analysis_input"]["training_source"]["sha256"])
                     output.append(record)
         except (OSError, ValueError, KeyError) as exc:
             output.append({"record_type": "failed", "status": "invalid_evaluation", "run_dir": str(run), "error": str(exc)})

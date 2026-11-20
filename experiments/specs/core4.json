@@ -65,7 +65,7 @@
       "filename": "eval_heldout.jsonl"
     },
     "batch_size": 8,
-    "n_prompts": 1000,
+    "n_prompts": 500,
     "max_new_tokens": 512
   },
   "detection": {

@@ -209,6 +209,9 @@ def upload_plan(run, repo, partial=False, retries_only=False):
         for line in data.splitlines():
             json.loads(line)
         files["training_metrics.jsonl"] = data
+    from hf_data import teacher_detection_result
+    if teacher_detection_result(run, cfg) is not None:
+        add(run / "teacher_detection.json")
     files["README.md"] = student_card(run, cfg, json.loads((run / "DONE").read_text()), repo).encode()
     return "model", files
 

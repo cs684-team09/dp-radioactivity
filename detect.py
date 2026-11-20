@@ -8,6 +8,9 @@ scored answers together ("pool z" / "pool p"): a weak watermark that no single a
 significant over many answers. --min-answer-tokens leaves out answers shorter than that (use 200,
 config.MIN_ANSWER_TOKENS, for student answers) from every summary statistic; scores.jsonl keeps all answers.
 CPU only.
+
+--teacher-run scores the exact train.jsonl referenced by a student config and
+saves teacher_detection.json (full-pool and budget results). It does not generate text.
 """
 import argparse
 import itertools
@@ -114,7 +117,8 @@ def budget_curves(rows, watermark, budgets, *, min_tokens=16, min_answer_tokens=
 
 
 def detection_report(rows, spec, vocab_size, *, budgets=(1000, 5000, 10000, 50000), wrong_keys=(42,),
-                     order_seeds=(0, 1, 2, 3, 4), min_tokens=16, min_answer_tokens=0, threshold=4.0):
+                    order_seeds=(0, 1, 2, 3, 4), min_tokens=16, min_answer_tokens=0, threshold=4.0,
+                    include_full_pool=False):
     """Question-order sensitivity is descriptive; it is not independent seed replication."""
     if spec["algorithm"] != "kgw":
         raise ValueError("budget evidence units currently implement KGW; add algorithm-specific units for a new detector")
@@ -149,6 +153,13 @@ def detection_report(rows, spec, vocab_size, *, budgets=(1000, 5000, 10000, 5000
                                 if samples else None})
         reports.append({"key_role": label, "key": key, "curves": canonical,
                         "orderings": permutations, "order_sensitivity": sensitivity})
+        if include_full_pool:
+            count, green_count = len(cache[1]), sum(cache[1].values())
+            full_score = count_score(count, green_count, watermark.green.gamma)
+            reports[-1]["full_pool"] = {"eligible_events": count, "n_green": green_count,
+                                        "green_fraction": green_count / count if count else None,
+                                        **full_score, "threshold": threshold,
+                                        "detected": full_score["z"] > threshold if count else None}
     return {"watermark": spec, "budgets": sorted(set(budgets)), "min_tokens": min_tokens,
             "min_answer_tokens": min_answer_tokens, "threshold": threshold,
             "evidence_unit": "globally unique within-answer adjacent response-token pair",
@@ -159,9 +170,114 @@ def detection_report(rows, spec, vocab_size, *, budgets=(1000, 5000, 10000, 5000
             "keys": reports}
 
 
+def teacher_detection(train_run, *, budgets=(1000, 5000, 10000, 50000), wrong_keys=(42,),
+                      order_seeds=(0, 1, 2, 3, 4), min_tokens=16, min_answer_tokens=200,
+                      threshold=4.0, clean_data=None):
+    """Score the exact supervised teacher answers, not student generations.
+
+    Caller holds the run's evaluation lock. No model/tokenizer is loaded.
+    Optional clean data must contain the same questions in the same order.
+    Runs sharing a parent directory share one locked report per input/settings identity.
+    """
+    from experiments import canonical_hash
+    from hf_data import ANSWER_FIELDS, load_jsonl, reference, resolve_file, sibling, file_metadata
+    from pipeline import atomic_json
+    run = Path(train_run).resolve()
+    cfg = json.loads((run / "config.json").read_text())
+    source = reference(cfg["sources"]["training"]["reference"])
+    rows, metadata = load_jsonl(source, ANSWER_FIELDS)
+    teacher_ref = sibling(source, "config.json")
+    teacher_path = resolve_file(teacher_ref)
+    teacher = json.loads(teacher_path.read_text())
+    teacher_metadata = file_metadata(teacher_ref, teacher_path)
+    if (metadata["sha256"] != cfg["sources"]["training"]["sha256"]
+            or teacher_metadata["sha256"] != cfg["sources"]["teacher"]["sha256"]):
+        raise ValueError("teacher detection inputs differ from the actual training sources")
+    wm = from_run_config(teacher)
+    if wm != from_run_config(cfg["teacher"]) or teacher["vocab_size"] != cfg["teacher"]["vocab_size"]:
+        raise ValueError("teacher detection settings differ from training metadata")
+    size = teacher["vocab_size"]
+    def indexed(data):
+        if any(t >= size for row in data for t in row["token_ids"]):
+            raise ValueError("teacher answer token ID exceeds detector vocabulary")
+        return [{**row, "prompt_index": i} for i, row in enumerate(data)]
+    rows = indexed(rows)
+    settings = {"budgets": sorted(set(budgets)), "wrong_keys": list(wrong_keys),
+                "order_seeds": list(order_seeds), "min_tokens": min_tokens,
+                "min_answer_tokens": min_answer_tokens, "threshold": threshold}
+    control_rows, control = None, None
+    if clean_data:
+        clean_ref = reference(clean_data)
+        control_rows, clean_source = load_jsonl(clean_ref, ANSWER_FIELDS)
+        clean_cfg_ref = sibling(clean_ref, "config.json")
+        clean_cfg_path = resolve_file(clean_cfg_ref)
+        clean_cfg = json.loads(clean_cfg_path.read_text())
+        clean_wm = from_run_config(clean_cfg)
+        if (clean_wm["algorithm"] != wm["algorithm"] or clean_wm["parameters"]["delta"] != 0
+                or clean_wm["parameters"]["key"] != wm["parameters"]["key"]
+                or clean_wm["parameters"]["gamma"] != wm["parameters"]["gamma"]
+                or clean_cfg["vocab_size"] != size or clean_cfg["model"] != teacher["model"]):
+            raise ValueError("clean teacher control must have delta 0 and matching model/key/gamma/vocabulary")
+        if [(r["question_id"], r["question"]) for r in control_rows] != [(r["question_id"], r["question"]) for r in rows]:
+            raise ValueError("clean teacher control must contain the same training questions in source order")
+        control_rows = indexed(control_rows)
+        control = {"data": clean_source, "config": file_metadata(clean_cfg_ref, clean_cfg_path)}
+    identity = {"version": 1, "include_full_pool": True, "training_source": metadata, "teacher_config_source": teacher_metadata,
+                "watermark": wm, "vocab_size": size, "settings": settings, "clean_control": control,
+                "order": "training JSONL source order; within-answer globally unique pairs"}
+    path = run / "teacher_detection.json"
+    analysis_hash = canonical_hash(identity)
+    shared = run.parent / "teacher-detection" / analysis_hash
+    shared.mkdir(parents=True, exist_ok=True)
+    cache = shared / "summary.json"
+
+    def compatible(report):
+        return (report.get("status") == "complete" and report.get("data_role") == "teacher_training_answers"
+                and report.get("analysis_input") == identity and report.get("analysis_hash") == analysis_hash
+                and report.get("n_answers") == len(rows) and "keys" in report.get("evidence", {}))
+
+    # Separate opens plus flock serialize concurrent worker processes. A killed
+    # owner releases the lock; only an atomic, complete summary can be reused.
+    import fcntl
+    with (shared / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if cache.exists():
+            result = json.loads(cache.read_text())
+            if not compatible(result):
+                raise ValueError(f"shared teacher detection cache is inconsistent: {cache}")
+            print(f"Reusing teacher training-data check: {cache}", flush=True)
+        elif path.exists() and compatible(json.loads(path.read_text())):
+            # Promote an existing report without rerunning detection.
+            result = json.loads(path.read_text())
+            atomic_json(cache, result)
+            print(f"Cached existing teacher training-data check: {cache}", flush=True)
+        else:
+            evidence = detection_report(rows, wm, size, include_full_pool=True, **settings)
+            curves = evidence["keys"][0]["curves"]
+            complete = [curve for curve in curves if curve["status"] == "complete"]
+            budget_check = ("detected" if any(c["detected"] for c in complete) else "not_detected") if complete else "insufficient_evidence"
+            full = evidence["keys"][0]["full_pool"]
+            check = ("detected" if full["detected"] else "not_detected") if full["eligible_events"] else "insufficient_evidence"
+            result = {"schema_version": 1, "status": "complete", "analysis_hash": canonical_hash(identity),
+                      "analysis_input": identity, "data_role": "teacher_training_answers", "n_answers": len(rows),
+                      "evidence": evidence, "correct_key_check": check, "correct_key_budget_check": budget_check,
+                      "clean_control": {"sources": control, "evidence": detection_report(control_rows, wm, size, include_full_pool=True, **settings)}
+                                      if control_rows is not None else None,
+                      "interpretation": "Input-watermark diagnostic, not student inheritance or an independent training replicate. "
+                                        "No detection is not proof of absent watermark; inspect budget sufficiency and controls."}
+            atomic_json(cache, result)
+            print(f"Teacher training-data check: {check}; {cache}", flush=True)
+        # Preserve portable per-student artifacts and existing upload/aggregate
+        # interfaces. Copying a report never recomputes the teacher evidence.
+        atomic_json(path, result)
+    return result
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("runs", nargs="+", help="run dirs containing generations.jsonl")
+    p.add_argument("runs", nargs="*", help="run dirs containing generations.jsonl")
+    p.add_argument("--teacher-run", help="student training directory: score its exact teacher training data and save teacher_detection.json")
+    p.add_argument("--teacher-clean-data", help="optional matched delta-0 train JSONL or pinned reference JSON; with --teacher-run")
     p.add_argument("--null-run", help="unwatermarked run to compute ROC-AUC against")
     p.add_argument("--key", type=int, help="override the run's key")
     p.add_argument("--gamma", type=float, help="override the run's gamma")
@@ -228,6 +344,17 @@ def auc(pos, neg):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.teacher_run:
+        if args.runs or args.key is not None or args.gamma is not None or args.null_run:
+            raise ValueError("teacher-run reads the actual training key/config; omit runs, key/gamma overrides and null-run")
+        from pipeline import locked
+        with locked(Path(args.teacher_run) / ".evaluation.lock"):
+            return teacher_detection(args.teacher_run, budgets=args.budgets or (1000, 5000, 10000, 50000),
+                                     wrong_keys=args.wrong_keys, order_seeds=args.order_seeds,
+                                     min_tokens=args.min_tokens, min_answer_tokens=args.min_answer_tokens,
+                                     threshold=args.z_threshold, clean_data=args.teacher_clean_data)
+    if not args.runs or args.teacher_clean_data:
+        raise ValueError("provide generation run directories, or use --teacher-run")
     override = args.key is not None or args.gamma is not None
     null_z = None
     if args.null_run:

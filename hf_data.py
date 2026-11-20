@@ -210,3 +210,22 @@ def complete_generations(directory):
             or any(r.get("checkpoint_hash") != cfg["target"]["checkpoint_hash"] for r in rows)):
         raise ValueError("generation checkpoint/order differs from config")
     return cfg, rows
+
+
+def teacher_detection_result(run, cfg):
+    """Optional for older runs; validate provenance before publication/aggregation."""
+    path = Path(run) / "teacher_detection.json"
+    if not path.exists():
+        return None
+    from experiments import canonical_hash
+    from watermarks import from_run_config
+    report = json.loads(path.read_text())
+    identity = report["analysis_input"]
+    if (report.get("status") != "complete" or report.get("data_role") != "teacher_training_answers"
+            or report.get("analysis_hash") != canonical_hash(identity)
+            or identity["training_source"]["sha256"] != cfg["sources"]["training"]["sha256"]
+            or identity["teacher_config_source"]["sha256"] != cfg["sources"]["teacher"]["sha256"]
+            or identity["watermark"] != from_run_config(cfg["teacher"])
+            or report["evidence"]["watermark"] != identity["watermark"]):
+        raise ValueError("teacher detection report differs from the actual training sources/settings")
+    return report

@@ -377,7 +377,7 @@ def run_child(command, stop, *, cwd=ROOT, grace=540):
 def sbatch_command(work, worklist, *, predecessor=None, retry_failed=False):
     worker = Path(worklist).resolve().parent
     command = ["sbatch", "--parsable", "--nodes=1", "--gres=gpu:1", "--ntasks=1",
-               "--partition=gtx", "--exclude=cook033", "--cpus-per-task=4", "--mem=24G",
+               "--partition=gtx", "--exclude=cook033,cook034", "--cpus-per-task=4", "--mem=24G",
                "--time=00:05:00" if work.get("smoke") else "--time=01:25:00",
                "--signal=B:USR1@120" if work.get("smoke") else "--signal=B:USR1@600",
                "--job-name=dpw-" + work["assignment_hash"][:12], "--chdir=" + work["repo_root"],

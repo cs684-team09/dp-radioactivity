@@ -245,6 +245,10 @@ def main(argv=None):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("another evaluation is already writing this training run")
+        from detect import teacher_detection
+        teacher_detection(run, budgets=args.budgets, wrong_keys=args.wrong_keys, order_seeds=args.order_seeds,
+                          min_tokens=args.min_tokens, min_answer_tokens=args.min_answer_tokens,
+                          threshold=args.z_threshold)
         if args.snapshots == ["all"]:
             args.snapshots = [p.name for p in sorted((run / "snapshots").glob("*")) if (p / "metadata.json").is_file()] + ["final"]
         labels = (["base"] if not args.no_base else []) + args.snapshots

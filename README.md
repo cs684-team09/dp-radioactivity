@@ -173,6 +173,72 @@ a stale running/interrupted status is not proof that publication succeeded. `pub
 record successful publication. Other workers continue independently. Private destinations require write access
 for all teammates. Cook GPU memory and four-worker performance still require opt-in testing.
 
+### Teacher training-data watermark diagnostic
+
+Future `evaluate.py` runs automatically score the **exact teacher answer token IDs used for student training**,
+using their recorded data/config hashes and the student evaluation's keys, filters, budgets, and order-sensitivity settings.
+This is CPU scoring, with no new model inference or student training. It reads `train.jsonl` through the training
+config's pinned reference; the original `detect.py <generation-directory>` CLI continues to read `generations.jsonl`.
+
+Teacher scoring is shared across student configurations under the same runs root. A blocking file lock lets the
+first worker compute the report while concurrent workers wait and reuse it. The cache identity includes the pinned
+training/config sources and their content hashes, watermark settings, vocabulary size, evidence budgets, filtering,
+order seeds, threshold, and optional clean control. Student epsilon, training seed, and LoRA settings do not affect it.
+Thus four students on the same delta/settings require **one** teacher analysis; the 16-student/four-delta matrix
+requires **four**. Changed inputs/settings get a new cache entry. Separate runs roots/homes have separate caches;
+this is not a cross-account HF coordination service.
+
+The shared local artifact lives at `students/teacher-detection/<analysis-hash>/summary.json`. Only complete summaries
+are published atomically; if its owner is interrupted, the lock is released and the next worker can finish the analysis.
+An existing compatible per-student report can seed this cache without redetection.
+
+Each student directory still receives a portable copy, `teacher_detection.json`, containing source provenance,
+correct-key and wrong-key results, full-pool pooled statistics over all eligible training answers, and exact ordered
+evidence-budget curves. These copies identify the same shared report via `analysis_hash`; copying/uploading the
+report does not run detection again. Existing HF upload and aggregation layouts remain compatible.
+`correct_key_check` describes full-pool detection; `correct_key_budget_check` describes the requested complete budgets.
+`insufficient_evidence` is distinguished from a completed budget with no detection. This diagnostic does not block
+training or establish student inheritance: weak/absent teacher scores require investigation before interpreting DP effects.
+
+The report is included in both per-configuration and legacy uploads. Remote aggregation downloads/verifies it when
+present, and adds `teacher_z`, `teacher_detected`, `teacher_eligible_events`, `teacher_training_sha256`, and
+`teacher_detection_status` columns to individual student/base records at matching keys/budgets. It does not count teacher
+scores as additional trained models or independent training seeds. Old artifacts remain supported and show
+`teacher_detection_status=not_recorded`.
+
+For an already completed run, after updating the Cook clone, submit this **CPU-only** diagnostic for the standard student:
+
+```bash
+sbatch --output=runs/eli5-kgw-d2-n10k-e2-s0/teacher-check-%j.out \
+  cluster/tasks.sbatch python detect.py \
+  --teacher-run runs/eli5-kgw-d2-n10k-e2-s0/students/student-standard-r8-seed0-c2c6d47d7b04 \
+  --budgets 1000 5000 10000 50000 \
+  --min-answer-tokens 200
+```
+
+Optionally add `--teacher-clean-data runs/eli5-kgw-d2-n10k-e2-s0/prepared-data/d0/train.jsonl` to score the
+matched clean teacher answers with the same detector. A pinned JSON reference file can be supplied instead.
+Clean data must have the same questions in source order and matching teacher/key/gamma/vocabulary metadata.
+The clean report is explicitly null when no such control is supplied; it is not an empirical calibration claim.
+
+To attach and publish the report for **all four completed configurations** in one CPU job (scoring once, then
+reusing it for the remaining configurations):
+
+```bash
+sbatch --output=runs/eli5-kgw-d2-n10k-e2-s0/teacher-backfill-%j.out \
+  cluster/tasks.sbatch bash -c '
+set -e
+for run in "$1"/student-*; do
+  python detect.py --teacher-run "$run" --budgets 1000 5000 10000 50000 --min-answer-tokens 200
+  python upload.py "$run" --repo cs684-team09/eli5-kgw-dp-students-360m-n10k-e2-s0 --configuration
+done
+' _ runs/eli5-kgw-d2-n10k-e2-s0/students
+```
+
+After this succeeds, rerun the explicit aggregation command to publish a CSV containing the teacher columns.
+Existing adapters and generations are reused. Do not resume old frozen GPU workers with changed source code;
+this CPU backfill does not need a new Cook smoke proof. Future GPU submissions require a new proof for the updated code.
+
 ### 5. Aggregate manually after the required configurations have published
 
 One person submits a CPU-only aggregation job, even when the files were produced under different Cook accounts:
@@ -952,7 +1018,9 @@ operation, last error, and per-run `compute_complete`, `fully_complete`, `upload
 brief status commands report the recorded worker state without revalidating corpora on the login node. An informational `checkpoint_info.json`
 tracks progress; only the real optimizer/accountant checkpoint is used to resume training.
 
-The worker preserves fp32, the Cook module/venv, `--exclude=cook033`, and allocator guidance. It refuses silent CPU
+The worker preserves fp32, the Cook module/venv, `--exclude=cook033,cook034`, and allocator guidance. Cook034 is
+excluded after a device-handle error and CUDA initialization failures in diagnostic job 2895; an idle Slurm state
+does not establish GPU health. Remove that exclusion only after repair and a successful GPU check. It refuses silent CPU
 fallback and never modifies GPU visibility. At the warning, it stops the child and waits for exit/lock release
 before `scontrol requeue` or **one** `sbatch --dependency=afterany:<current-job>` continuation. A persisted request
 prevents duplicate successors. An ambiguous lost sbatch response stops automatic retries: inspect `squeue`/`sacct`
