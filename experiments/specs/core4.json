@@ -10,6 +10,38 @@
   },
   "datasets": [
     {
+      "name": "clean",
+      "data": {
+        "repo_id": "cs684-team09/eli5-1.7b-kgw-delta0",
+        "revision": "cc49744ea38d27346ae91a6d31b853b1de783141",
+        "filename": "train.jsonl"
+      },
+      "watermark": {
+        "algorithm": "kgw",
+        "parameters": {
+          "key": 15485863,
+          "gamma": 0.25,
+          "delta": 0
+        }
+      }
+    },
+    {
+      "name": "kgw-d1",
+      "data": {
+        "repo_id": "cs684-team09/eli5-1.7b-kgw-delta1",
+        "revision": "459cea4ef94dac19f73e83be4abd6bc57b3961bd",
+        "filename": "train.jsonl"
+      },
+      "watermark": {
+        "algorithm": "kgw",
+        "parameters": {
+          "key": 15485863,
+          "gamma": 0.25,
+          "delta": 1
+        }
+      }
+    },
+    {
       "name": "kgw-d2",
       "data": {
         "repo_id": "cs684-team09/eli5-1.7b-kgw-delta2",
@@ -22,6 +54,22 @@
           "key": 15485863,
           "gamma": 0.25,
           "delta": 2
+        }
+      }
+    },
+    {
+      "name": "kgw-d4",
+      "data": {
+        "repo_id": "cs684-team09/eli5-1.7b-kgw-delta4",
+        "revision": "e123492768de85a64854f298638f62da54515352",
+        "filename": "train.jsonl"
+      },
+      "watermark": {
+        "algorithm": "kgw",
+        "parameters": {
+          "key": 15485863,
+          "gamma": 0.25,
+          "delta": 4
         }
       }
     }
