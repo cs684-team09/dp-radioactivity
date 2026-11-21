@@ -341,11 +341,21 @@ class UploadWarningTests(unittest.TestCase):
     def test_aggregation_publishes_csv_from_pinned_verified_artifacts(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            run = root / 'remote/students/student-A'; run.mkdir(parents=True)
+            snapshot = root / 'remote/snapshots' / ('a' * 40)
+            blobs = root / 'remote/blobs'; blobs.mkdir(parents=True)
+            run = snapshot / 'students/student-A'; run.mkdir(parents=True)
             files = {'config.json': b'{"training_hash":"abc"}', 'DONE': b'{"training_hash":"abc"}',
-                     'evaluation_index.json': b'{"evaluations": [{"target":"final"}]}'}
+                     'evaluation_index.json': json.dumps({'evaluations': [{
+                         'target': 'final', 'generation_dir': 'evaluations/final',
+                         'summary_path': 'evaluations/final/summary.json'}]}).encode(),
+                     **{f'evaluations/final/{name}': b'fixture' for name in
+                        ('config.json', 'DONE', 'generations.jsonl', 'summary.json')}}
             for name, data in files.items():
-                (run / name).write_bytes(data)
+                path = run / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                blob = blobs / study_results.sha(data)
+                blob.write_bytes(data)
+                path.symlink_to(os.path.relpath(blob, path.parent))
             manifest = {'run_id': run.name, 'training_hash': 'abc', 'files': {k: study_results.sha(v) for k, v in files.items()}}
             manifest['artifact_hash'] = experiments.canonical_hash(manifest)
             pipeline.atomic_json(run / 'publication.json', manifest)
@@ -355,7 +365,7 @@ class UploadWarningTests(unittest.TestCase):
             def aggregate(command):
                 Path(command[-1]).write_text('record_type,status\nindividual,complete\n')
                 return [{'record_type': 'individual', 'status': 'complete'}]
-            with hub(api, snapshot=Mock(return_value=str(root / 'remote'))), patch('aggregate.main', side_effect=aggregate):
+            with hub(api, snapshot=Mock(return_value=str(snapshot))), patch('aggregate.main', side_effect=aggregate):
                 provenance = study_results.aggregate_remote(args)
             self.assertEqual(provenance['revision'], 'a'*40)
             self.assertTrue((root / 'aggregate/aggregation.json').exists())
@@ -363,8 +373,15 @@ class UploadWarningTests(unittest.TestCase):
             self.assertEqual(len(operations), 2)
             self.assertTrue(all(o.path_in_repo.startswith('aggregates/') for o in operations))
             (run / 'config.json').write_text('{}')
-            with hub(api, snapshot=Mock(return_value=str(root / 'remote'))):
+            with hub(api, snapshot=Mock(return_value=str(snapshot))):
                 with self.assertRaisesRegex(ValueError, 'corrupt'):
+                    study_results.aggregate_remote(args)
+                # Even with the correct content, arbitrary symlink targets are rejected.
+                outside = root / 'outside.json'
+                outside.write_bytes(files['config.json'])
+                (run / 'config.json').unlink()
+                (run / 'config.json').symlink_to(outside)
+                with self.assertRaisesRegex(ValueError, 'unsafe artifact path'):
                     study_results.aggregate_remote(args)
 
 

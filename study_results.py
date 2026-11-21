@@ -109,6 +109,21 @@ def add_aggregate_parser(commands):
     p.add_argument('--local', action='store_true', help='explicit laptop/local test execution')
 
 
+def artifact_path(run, name, blobs):
+    """Accept ordinary files and HF snapshot links to this repository's blobs."""
+    if (not isinstance(name, str) or '\\' in name
+            or any(part in {'', '.', '..'} for part in name.split('/'))):
+        raise ValueError(f'unsafe artifact path: {name!r}')
+    path = run / name
+    if not path.parent.resolve().is_relative_to(run.resolve()):
+        raise ValueError(f'unsafe artifact directory: {name!r}')
+    resolved = path.resolve()
+    if not resolved.is_relative_to(run.resolve()) and not (
+            path.is_symlink() and blobs is not None and resolved.parent == blobs):
+        raise ValueError(f'unsafe artifact path: {name!r}')
+    return path
+
+
 def aggregate_remote(args):
     import os
     from huggingface_hub import HfApi, snapshot_download
@@ -126,22 +141,39 @@ def aggregate_remote(args):
     snapshot = Path(snapshot_download(args.repo, repo_type='model', revision=info.sha,
                          allow_patterns=['students/*/publication.json', 'students/*/config.json',
                                          'students/*/DONE', 'students/*/evaluation_index.json', 'students/*/teacher_detection.json',
-                                         'students/*/evaluations/**']))
+                                         'students/*/evaluations/**'])).resolve()
+    blobs = snapshot.parent.parent / 'blobs' if snapshot.parent.name == 'snapshots' and snapshot.name == info.sha else None
+    if blobs is not None and blobs.is_symlink():
+        raise ValueError('unsafe Hugging Face blob directory')
     runs = []
     hashes = set()
     for marker in sorted((snapshot / 'students').glob('*/publication.json')):
+        if marker.parent.is_symlink() or marker.parent.parent.is_symlink():
+            raise ValueError('unsafe published configuration directory')
+        artifact_path(marker.parent, marker.name, blobs)
         manifest = read_json(marker)
         if manifest.get('artifact_hash') != canonical_hash({k: v for k, v in manifest.items() if k != 'artifact_hash'}):
             raise ValueError(f'corrupt publication manifest: {marker}')
         if manifest['run_id'] != marker.parent.name or manifest['training_hash'] in hashes:
             raise ValueError('duplicate or inconsistent published training identity')
-        for name, digest in manifest['files'].items():
-            path = marker.parent / name
-            if not path.resolve().is_relative_to(marker.parent.resolve()):
-                raise ValueError('unsafe artifact path')
+        files = manifest['files']
+        verified = set()
+        for name, digest in files.items():
+            path = artifact_path(marker.parent, name, blobs)
             required = name in {'config.json', 'DONE', 'evaluation_index.json', 'teacher_detection.json'} or name.startswith('evaluations/')
             if required and (not path.is_file() or sha(path) != digest):
                 raise ValueError(f'published evaluation artifact missing or corrupt: {path}')
+            if required:
+                verified.add(name)
+        if not {'config.json', 'DONE', 'evaluation_index.json'} <= verified:
+            raise ValueError('publication manifest is missing required configuration artifacts')
+        index = read_json(marker.parent / 'evaluation_index.json')
+        for evaluation in index['evaluations']:
+            generation = evaluation['generation_dir']
+            referenced = {evaluation['summary_path'], *(f'{generation}/{name}' for name in
+                                                        ('config.json', 'DONE', 'generations.jsonl'))}
+            if not referenced <= verified:
+                raise ValueError('evaluation index references artifacts outside its verified publication')
         if read_json(marker.parent / 'config.json')['training_hash'] != manifest['training_hash']:
             raise ValueError('published training identity mismatch')
         done = read_json(marker.parent / 'DONE')
