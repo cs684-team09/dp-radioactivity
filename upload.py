@@ -186,6 +186,10 @@ def upload_plan(run, repo, partial=False, retries_only=False):
             if (summary["checkpoint"]["checkpoint_hash"] != gen["target"]["checkpoint_hash"]
                     or gen["model"] != cfg["model"] or gen["model_revision"] != cfg["model_revision"]):
                 raise ValueError("evaluation model identity differs from training")
+            if "reading_mode" in entry:
+                from reading_mode import validate_report
+                validate_report(entry["reading_mode"], cfg, gen["target"]["checkpoint_hash"],
+                                summary["evaluation_input"]["detector"])
             hashes = final_hashes
             if label not in {"base", "final"}:
                 if Path(label).name != label or label.startswith("."):

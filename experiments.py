@@ -88,7 +88,7 @@ def content_digest(ref, deferred=()):
 def expand_recipe(spec, *, base_dir=".", ready=False):
     """No network calls. ready=True rejects every unresolved HF revision."""
     fields(spec, {"name", "student", "teacher", "datasets", "training_defaults", "training",
-                  "seeds", "generation", "detection", "validation", "snapshot_epochs", "output_repo_prefix", "output_repo", "results_repo", "preparation"},
+                  "seeds", "generation", "detection", "reading_prompts", "validation", "snapshot_epochs", "output_repo_prefix", "output_repo", "results_repo", "preparation"},
            "recipe", ("name", "student", "teacher", "datasets", "training", "seeds", "generation"))
     if not isinstance(spec["name"], str) or not re.fullmatch(r"[A-Za-z0-9_-]+", spec["name"]):
         raise ValueError("name must contain only letters, digits, underscores, and hyphens")
@@ -197,6 +197,8 @@ def expand_recipe(spec, *, base_dir=".", ready=False):
     number(detection["z_threshold"], "z_threshold")
     detection["z_threshold"] = float(detection["z_threshold"])
     detection["budgets"] = sorted(detection["budgets"])
+    reading_prompts = spec.get("reading_prompts", 0)
+    number(reading_prompts, "reading_prompts", integer=True)
     snapshots = spec.get("snapshot_epochs", [])
     if not isinstance(snapshots, list):
         raise ValueError("snapshot_epochs must be a list")
@@ -248,6 +250,7 @@ def expand_recipe(spec, *, base_dir=".", ready=False):
                      "label": f"{label}__{mode_label}__seed{seed}", "experiment": spec["name"],
                      "training_hash": th, "training": train, "generation_hash": gh, "generation": generation,
                      "detection_hash": dh, "detection": det,
+                     **({"reading_prompts": reading_prompts} if reading_prompts else {}),
                      "validation": validation, "snapshot_epochs": snapshots,
                      "output_repo": f"{output_prefix}-{run_id}" if output_prefix else None,
                      **({"results_repo": results_repo} if results_repo else {}),

@@ -183,10 +183,18 @@ def _evaluate_target(args, label, index, locks):
         atomic_json(summary_path, summary)
     entry = {"target": label, "generation_hash": gen_cfg["generation_hash"], "evaluation_hash": evaluation_hash,
              "generation_dir": str(out.resolve()), "summary_path": str(summary_path.resolve())}
+    if args.reading_prompts:
+        from reading_mode import evaluate as evaluate_reading
+        entry["reading_mode"] = evaluate_reading(cfg, adapter, target, out, wm, n_prompts=args.reading_prompts,
+                                                budgets=args.budgets, wrong_keys=args.wrong_keys)
+    else:
+        previous = next((e for e in index["evaluations"] if e["evaluation_hash"] == evaluation_hash), {})
+        if "reading_mode" in previous:
+            entry["reading_mode"] = previous["reading_mode"]
     index["evaluations"] = [e for e in index["evaluations"] if e["evaluation_hash"] != evaluation_hash] + [entry]
     atomic_json(Path(args.train_run) / "evaluation_index.json", index)
     print(f"{label}: {summary_path}; capability evaluator unconfigured", flush=True)
-    return summary
+    return {**summary, **({"reading_mode": entry["reading_mode"]} if "reading_mode" in entry else {})}
 
 
 def parse_args(argv=None):
@@ -212,6 +220,8 @@ def parse_args(argv=None):
     p.add_argument("--clean-control", nargs="*", default=[], help="completed base/clean generation directories")
     p.add_argument("--validation-batch-size", type=int, default=8)
     p.add_argument("--skip-generation", action="store_true", help="reuse complete collections, e.g. new detector budgets")
+    p.add_argument("--reading-prompts", type=int, default=0,
+                   help="run reading mode on this many teacher training answers; zero disables it")
     p.add_argument("--upload", action="store_true", help="explicitly publish completed artifacts after evaluation")
     p.add_argument("--repo", help="private HF model output repo, required with --upload")
     known, _ = p.parse_known_args(argv)
@@ -222,6 +232,7 @@ def parse_args(argv=None):
             p.error("manifest describes a different trained model")
         values = {k: v for k, v in plan["generation"].items() if k in GEN_DEFAULTS or k in {"prompts", "intermediate_prompts"}}
         values["validation"] = plan.get("validation")
+        values["reading_prompts"] = plan.get("reading_prompts", 0)
         values.update({"z_threshold" if k == "z_threshold" else k: v for k, v in plan.get("detection", {}).items()
                        if k in {"budgets", "wrong_keys", "min_tokens", "min_answer_tokens", "z_threshold"}})
         p.set_defaults(**values)
@@ -230,7 +241,8 @@ def parse_args(argv=None):
             or args.validation_batch_size <= 0 or args.batch_size <= 0 or args.max_new_tokens <= 0
             or args.seed < 0 or not math.isfinite(args.temperature) or args.temperature <= 0
             or not 0 < args.top_p <= 1 or not math.isfinite(args.z_threshold)
-            or args.min_tokens < 0 or args.min_answer_tokens < 0 or any(n <= 0 for n in args.budgets)):
+            or args.min_tokens < 0 or args.min_answer_tokens < 0 or args.reading_prompts < 0
+            or any(n <= 0 for n in args.budgets)):
         p.error("invalid evaluation settings")
     if args.upload and not args.repo:
         p.error("--upload requires --repo")

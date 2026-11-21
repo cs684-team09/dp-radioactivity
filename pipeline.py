@@ -261,6 +261,15 @@ def evaluation_complete(run, plan, snapshot_epochs):
                    if k not in {"generation_hash"}}
         if any(detector.get(k) != v for k, v in desired.items()) or detector.get("order_seeds") != [0, 1, 2, 3, 4]:
             continue
+        if plan.get("reading_prompts"):
+            from reading_mode import validate_report
+            if "reading_mode" not in record:
+                continue
+            try:
+                validate_report(record["reading_mode"], cfg, summary["checkpoint"]["checkpoint_hash"],
+                                detector, plan["reading_prompts"])
+            except ValueError:
+                continue
         directory = Path(record["generation_dir"])
         directory = directory if directory.is_absolute() else run / directory
         if not (directory / "DONE").is_file():
@@ -526,10 +535,14 @@ def progress_digest(work):
         progress.append(read_json(run / "evaluation_index.json"))
         for path in sorted((run / "evaluations").glob("**/generations.jsonl")):
             progress.append((str(path), path.stat().st_size))
+        for path in sorted((run / "evaluations").glob("**/reading-mode/*.json")):
+            progress.append((str(path), path.stat().st_size, path.stat().st_mtime_ns))
         progress.append(read_json(run / "upload_receipt.json"))
     # Base collection can be the first interrupted stage of an otherwise completed run.
     for path in sorted((Path(work["runs_root"]) / "base-evaluations").glob("*/generations.jsonl")):
         progress.append((str(path), path.stat().st_size))
+    for path in sorted((Path(work["runs_root"]) / "base-evaluations").glob("*/reading-mode/*.json")):
+        progress.append((str(path), path.stat().st_size, path.stat().st_mtime_ns))
     return canonical_hash(progress)
 
 

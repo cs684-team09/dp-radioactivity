@@ -45,6 +45,24 @@ def collect_run(run):
             selected = sorted(answers, key=lambda r: r["prompt_index"])[:summary["evidence"]["n_answers"]]
             if canonical_hash(selected) != summary["evaluation_input"]["selected_answers_sha256"]:
                 raise ValueError("evaluation answers have changed")
+            if "reading_mode" in entry:
+                from reading_mode import validate_report
+                report = entry["reading_mode"]
+                validate_report(report, cfg, gen["target"]["checkpoint_hash"],
+                                summary["evaluation_input"]["detector"])
+                for key_result in report["keys"]:
+                    for curve in [*key_result["curves"], key_result["full_pool"]]:
+                        output.append({"record_type": "reading_mode", "detector_method": "kgw_reading_mode_v1",
+                                       "run_dir": str(run), "mode": summary["mode"], "checkpoint": entry["target"],
+                                       "model_role": summary["model_role"], "training_hash": summary["training_hash"],
+                                       "training_seed": summary["training_seed"], "target_epsilon": summary["target_epsilon"],
+                                       "actual_epsilon": summary["actual_epsilon"],
+                                       "analysis_hash": report["analysis_hash"], "probe_role": "training_examples",
+                                       "n_probe_answers": report["n_answers"],
+                                       "alpha": report["analysis_input"]["alpha"],
+                                       "key_role": key_result["key_role"], "key": key_result["key"],
+                                       "reading_scope": "full_pool" if curve["budget"] is None else "budget",
+                                       **curve})
             utility = summary["utility"]
             protocol = {k: v for k, v in gen["generation_input"].items() if k != "checkpoint_hash"}
             scientific = {k: v for k, v in cfg.get("scientific_config", cfg).items()
@@ -62,7 +80,8 @@ def collect_run(run):
                              "min_answer_tokens": summary["evidence"]["min_answer_tokens"],
                              "order_seeds": summary["evaluation_input"]["detector"]["order_seeds"],
                              "controls": summary["evaluation_input"]["controls"]}
-                    record = {"record_type": "individual", "status": curve["status"], "run_dir": str(run),
+                    record = {"record_type": "individual", "detector_method": "generated_answer_kgw",
+                              "status": curve["status"], "run_dir": str(run),
                               "training_hash": summary["training_hash"], "generation_hash": summary["generation_hash"],
                               "evaluation_hash": summary["evaluation_hash"], "checkpoint_hash": summary["checkpoint"]["checkpoint_hash"],
                               "order_seeds": json.dumps(summary["evaluation_input"]["detector"]["order_seeds"]),
@@ -108,8 +127,12 @@ def collect_run(run):
 
 def summarize(records):
     """Deduplicate reused physical models; never count question permutations as seeds."""
-    unique, extra = {}, []
+    unique, reading, extra = {}, {}, []
     for row in records:
+        if row["record_type"] == "reading_mode":
+            identity = (row["analysis_hash"], row["key_role"], row["key"], row["budget"])
+            reading.setdefault(identity, row)
+            continue
         if row["record_type"] != "individual":
             extra.append(row)
             continue
@@ -140,7 +163,7 @@ def summarize(records):
             result[key + "_mean"] = statistics.mean(values) if values else None
             result[key + "_sd"] = statistics.stdev(values) if len(values) > 1 else None
         extra.append(result)
-    return [{k: v for k, v in r.items() if not k.startswith("_")} for r in individuals + extra]
+    return [{k: v for k, v in r.items() if not k.startswith("_")} for r in [*individuals, *reading.values(), *extra]]
 
 
 def main(argv=None):

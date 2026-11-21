@@ -79,6 +79,7 @@
       42
     ]
   },
+  "reading_prompts": 500,
   "validation": {
     "repo_id": "cs684-team09/eli5-1.7b-eval",
     "revision": "REPLACE_EVAL_COMMIT",

@@ -173,6 +173,42 @@ a stale running/interrupted status is not proof that publication succeeded. `pub
 record successful publication. Other workers continue independently. Private destinations require write access
 for all teammates. Cook GPU memory and four-worker performance still require opt-in testing.
 
+### Student watermark detection in reading mode
+
+`core4.json` enables two student detectors. The existing generated-answer KGW detector scores free-running
+held-out answers. The open-model detector follows Sections 4.2 and D.2.2 of
+[Sander et al. (NeurIPS 2024)](https://proceedings.neurips.cc/paper_files/paper/2024/file/2567c95fd41459a98a73ba893775d22a-Paper-Conference.pdf).
+It feeds saved teacher answers through each student checkpoint, scores the model's top next-token prediction
+at the first occurrence of each watermark window in its attention prefix, and deduplicates window/prediction
+pairs across examples. It uses the inclusive binomial tail from the authors' released KGW detector,
+with its numerical floor of 1e-200 and a detection cutoff of p < 1e-5.
+
+`reading_prompts` sets how many training answers to probe for every model (500 in core4; zero or omitted
+disables this method). The same source-order prefix is used for base, snapshots and final models. The repo
+uses its original KGW key and one-token window, and separate ELI5 question/answer contexts. The paper used
+different models, data and probe sizes. This is the supervised open-model setting, so a positive result measures
+signal in familiar contexts. Compare base and wrong-key results, and use matched clean-trained students when
+available to assess false alarms. The existing held-out generation results remain the measure of output detection.
+
+The evaluator checkpoints reading-mode progress and shares the base-model result across workers with identical
+probes. Published `evaluation_index.json` entries carry the reading-mode report; aggregation puts both detectors
+in `summary.csv` under `detector_method`. Reading-mode rows report full-pool and per-budget counts, green fraction,
+p-value and log10 p-value. Budgets beyond the available distinct pairs are marked `insufficient_evidence`.
+The teacher training-data diagnostic below measures the input signal separately.
+
+To extend a completed run, use its original evaluation plan from `students/workers/<assignment>/manifests/`
+and run this in a GPU allocation. Replace the two paths with the actual run directory and plan file:
+
+```bash
+HF_HUB_OFFLINE=1 python evaluate.py --train-run <student-run-directory> \
+  --manifest <original-evaluation-plan.json> --snapshots all \
+  --skip-generation --reading-prompts 500
+```
+
+This reuses the completed generations and saved adapters. After completion, republish with the existing
+`upload.py --configuration` command and rerun aggregation. For a new core4 submission the worker evaluates both
+methods before publication automatically.
+
 ### Teacher training-data watermark diagnostic
 
 Future `evaluate.py` runs automatically score the **exact teacher answer token IDs used for student training**,
