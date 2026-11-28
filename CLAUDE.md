@@ -26,7 +26,7 @@ distillation, and watermark radioactivity. The direction may drift from the prop
   `<run>/retries_r*.jsonl`, never into `generations.jsonl`; the filter takes each question's first passing answer.
   Re-run the filter after the last round and before training (subsets of an older `train.jsonl` change). The repetition
   limit is `config.MAX_NGRAM_REPEATS` (5); Yogesh's pipeline imports it from `teacher/filter.py`.
-- Core study: `experiments/specs/core4.json` now selects one delta (currently 2) and four training settings.
+- Core study: `experiments/specs/core4-grid.json` now selects one delta (currently 2) and four training settings.
   Each teammate edits their own dataset entry for delta 0, 1, 2, or 4; see README for matching pinned raw inputs.
   `experiments.py prepare` downloads pinned filtered `train.jsonl`/configs and submits a CPU-only split/publication
   job; when no evaluation input is supplied it caches the original ELI5 pair/train parquet shards and recreates the

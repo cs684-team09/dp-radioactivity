@@ -55,7 +55,7 @@ def hub(api=None, download=None, snapshot=None):
 
 
 def spec():
-    return pipeline.read_json(ROOT / 'experiments/specs/core4.json')
+    return pipeline.read_json(ROOT / 'experiments/specs/core4-grid.json')
 
 
 class SelectionTests(unittest.TestCase):
@@ -75,7 +75,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_parallel_submits_one_selected_configuration_per_job(self):
         with patch.object(experiments, 'submit_work', return_value={}) as submit, redirect_stdout(io.StringIO()):
-            experiments.main(['submit', str(ROOT / 'experiments/specs/core4.json'), '--parallel', '--max-active-jobs', '4', '--dry-run'])
+            experiments.main(['submit', str(ROOT / 'experiments/specs/core4-grid.json'), '--parallel', '--max-active-jobs', '4', '--dry-run'])
         calls = [c.args[0] for c in submit.call_args_list]
         self.assertEqual(len(calls), 4)
         self.assertEqual(len({c.run_id for c in calls}), 4)

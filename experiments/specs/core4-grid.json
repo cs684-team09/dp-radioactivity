@@ -1,0 +1,94 @@
+{
+  "name": "core4",
+  "student": {
+    "repo_id": "HuggingFaceTB/SmolLM2-360M-Instruct",
+    "revision": "a10cc1512eabd3dde888204e902eca88bddb4951"
+  },
+  "teacher": {
+    "repo_id": "HuggingFaceTB/SmolLM2-1.7B-Instruct",
+    "revision": "31b70e2e869a7173562077fd711b654946d38674"
+  },
+  "datasets": [
+    {
+      "name": "kgw-d2",
+      "data": {
+        "repo_id": "cs684-team09/eli5-1.7b-kgw-delta2",
+        "revision": "6d4d9e090d664d8dd3a94898be9edc61ea7cadf3",
+        "filename": "train.jsonl"
+      },
+      "watermark": {
+        "algorithm": "kgw",
+        "parameters": {
+          "key": 15485863,
+          "gamma": 0.25,
+          "delta": 2
+        }
+      }
+    }
+  ],
+  "training_defaults": {
+    "epochs": 2,
+    "micro_batch_size": 2,
+    "batch_size": 32,
+    "max_len": 640,
+    "lora_r": 8,
+    "lora_alpha": 16,
+    "lora_targets": [
+      "q_proj",
+      "v_proj"
+    ]
+  },
+  "training": [
+    {
+      "mode": "standard"
+    },
+    {
+      "mode": "dp",
+      "epsilon": 8
+    },
+    {
+      "mode": "dp",
+      "epsilon": 3
+    },
+    {
+      "mode": "dp",
+      "epsilon": 1
+    }
+  ],
+  "seeds": [
+    0
+  ],
+  "generation": {
+    "prompts": {
+      "repo_id": "cs684-team09/eli5-1.7b-eval",
+      "revision": "REPLACE_EVAL_COMMIT",
+      "filename": "eval_heldout.jsonl"
+    },
+    "batch_size": 8,
+    "n_prompts": 500,
+    "max_new_tokens": 512
+  },
+  "detection": {
+    "budgets": [
+      1000,
+      5000,
+      10000,
+      50000
+    ],
+    "wrong_keys": [
+      42
+    ]
+  },
+  "reading_prompts": 500,
+  "validation": {
+    "repo_id": "cs684-team09/eli5-1.7b-eval",
+    "revision": "REPLACE_EVAL_COMMIT",
+    "filename": "validation.jsonl"
+  },
+  "snapshot_epochs": [
+    1
+  ],
+  "output_repo_prefix": null,
+  "output_repo": null,
+  "results_repo": "cs684-team09/eli5-kgw-dp-students-360m-n10k-e2-s0"
+}

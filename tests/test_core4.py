@@ -50,7 +50,7 @@ class SplitTests(unittest.TestCase):
 
 class RecipeTests(unittest.TestCase):
     def runs(self):
-        path = ROOT / "experiments/specs/core4.json"
+        path = ROOT / "experiments/specs/core4-grid.json"
         spec = json.loads(path.read_text())
         self.assertEqual(len(experiments.expand_recipe(spec, base_dir=path.parent)), 4)
         clean = spec['datasets'][0]

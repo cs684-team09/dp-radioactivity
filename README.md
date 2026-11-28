@@ -12,7 +12,7 @@ experiment profile.
 
 ## Core study: one delta per teammate, four configurations each
 
-`experiments/specs/core4.json` now contains **one dataset (currently delta 2)**. It expands to standard training
+`experiments/specs/core4-grid.json` now contains **one dataset (currently delta 2)**. It expands to standard training
 and DP epsilon 8, 3, 1: four configurations. Keep the epochs, generation and evaluation settings the same for
 all teammates. Each person edits their own copy of the one dataset entry. No team shard numbers are needed.
 The original full matrix is four such recipes, one each for delta 0, 1, 2, 4 (16 trained configurations).
@@ -61,9 +61,9 @@ when sharing this destination, then reuse its pinned references; use a different
 On the login node, after loading the documented Cook module/venv and authenticating to HF:
 
 ```bash
-# Edit core4.json to contain your assigned delta first.
+# Edit core4-grid.json to contain your assigned delta first.
 # The data repository name records the teacher and split sizes.
-HF_HUB_OFFLINE=0 python experiments.py prepare experiments/specs/core4.json \
+HF_HUB_OFFLINE=0 python experiments.py prepare experiments/specs/core4-grid.json \
   --out runs/core4/prepared.json \
   --data-repo cs684-team09/eli5-smollm2-1.7b-kgw-train10k-val1k-eval1k
 ```
@@ -175,7 +175,7 @@ for all teammates. Cook GPU memory and four-worker performance still require opt
 
 ### Student watermark detection in reading mode
 
-`core4.json` enables two student detectors. The existing generated-answer KGW detector scores free-running
+`core4-grid.json` enables two student detectors. The existing generated-answer KGW detector scores free-running
 held-out answers. The open-model detector follows Sections 4.2 and D.2.2 of
 [Sander et al. (NeurIPS 2024)](https://proceedings.neurips.cc/paper_files/paper/2024/file/2567c95fd41459a98a73ba893775d22a-Paper-Conference.pdf).
 It feeds saved teacher answers through each student checkpoint, scores the model's top next-token prediction
