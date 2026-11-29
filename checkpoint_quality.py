@@ -129,9 +129,9 @@ def judge_answer(settings, example):
         raise ValueError(f"judge failed for question_id {ref['question_id']!r}: {exc}") from exc
 
 
-def cached_judgment(db, settings, example, judge):
+def cached_judgment(db, settings, example, judge, *, identity=None):
     ref, answer = example
-    key = canonical_hash([settings, ref["question"], ref["answer"], answer])
+    key = canonical_hash([identity or settings, ref["question"], ref["answer"], answer])
     cached = db.execute("SELECT result FROM scores WHERE id = ?", (key,)).fetchone()
     if cached:
         return validate_judgment(json.loads(cached[0]))
@@ -211,7 +211,8 @@ def evaluate(args, judge=judge_answer, bert_loader=load_bertscorer):
             db = stack.enter_context(closing(sqlite3.connect(out / "judge-cache.sqlite3")))
             settings = {"endpoint": args.judge_url.rstrip("/"), "model": args.judge_model,
                         "rubric_sha256": canonical_hash(RUBRIC), "temperature": 0}
-            summary["metrics"]["judge"] = settings
+            identity = getattr(args, "judge_identity", None)
+            summary["metrics"]["judge"] = {**settings, "endpoint": identity} if identity else settings
             db.execute("CREATE TABLE IF NOT EXISTS scores (id TEXT PRIMARY KEY, result TEXT NOT NULL)")
         scorer = None
         if "bertscore" in args.metrics:
@@ -225,7 +226,7 @@ def evaluate(args, judge=judge_answer, bert_loader=load_bertscorer):
                     row.update(score)
             if settings:
                 for i, (row, example) in enumerate(zip(checkpoint, examples), 1):
-                    grade = cached_judgment(db, settings, example, judge)
+                    grade = cached_judgment(db, settings, example, judge, identity=summary["metrics"]["judge"])
                     row.update({f"judge_{key}": value for key, value in grade.items()})
                     if i % 25 == 0:
                         print(f"{Path(meta['run']).name}/{meta['checkpoint']}: judged {i}/{len(ids)}", flush=True)
@@ -255,6 +256,7 @@ def main():
     parser.add_argument("--metrics", nargs="+", choices=["judge", "bertscore"], default=["judge", "bertscore"])
     parser.add_argument("--judge-url", help="explicit OpenAI-compatible API base URL ending in /v1")
     parser.add_argument("--judge-model", help="judge model identifier; use a fixed version")
+    parser.add_argument("--judge-identity", help=argparse.SUPPRESS)
     parser.add_argument("--bert-model", default=BERT_MODEL)
     parser.add_argument("--bert-revision", type=exact_revision, default=BERT_REVISION)
     parser.add_argument("--bert-layers", type=int, default=10)

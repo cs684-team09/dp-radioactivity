@@ -12,6 +12,29 @@ experiment profile.
 
 ## Score checkpoint answers against a clean teacher
 
+`quality_job.py submit` runs the full evaluation on Cook when the training outputs are already on that
+account's persistent storage. It uses the recipe's checkpoints and results repo. The first submission
+caches the judge and encoder on the login node. A one-GPU worker generates clean references, runs
+Qwen2.5-7B-Instruct through the module's CUDA `llama-server`, runs BERTScore on CUDA, and publishes
+both reports to `answer-quality/<worklist-hash>/` in the existing private results repo. A timeout
+warning requeues the worker if it made durable progress. The judge cache stays on Cook.
+
+After loading the Cook module and activating `cs684`, install `bert-score==0.3.13` in that environment once.
+Use a passing requeue smoke receipt for this checkout. For the four ten-epoch runs, submit with:
+
+```bash
+study=runs/eli5-kgw-d4-360m-fixed-eps-10epochs
+HF_HUB_OFFLINE=0 python quality_job.py submit \
+  --spec "$study/spec.json" --runs-root "$study/students" \
+  --out "$study/answer-quality" \
+  --cook-proof runs/cook-smoke-quality/cook-proof.json
+```
+
+If compute-node Hugging Face access fails, the worker keeps the reports and prints a login-node upload
+command. Retry publication with `HF_HUB_OFFLINE=0 python quality_job.py publish --out "$study/answer-quality"`.
+
+### Run the scorers separately
+
 `checkpoint_quality.py` compares saved base, snapshot, and final answers on the same questions.
 It reports teacher-explanation agreement from an independent LLM and BERTScore precision, recall,
 and F1. It reuses completed generation artifacts, so student adapters and GPUs are unnecessary for

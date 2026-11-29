@@ -363,8 +363,8 @@ class Stop:
         self.requested, self.signum = True, signum
 
 
-def run_child(command, stop, *, cwd=ROOT, grace=540):
-    env = dict(os.environ, HF_HUB_OFFLINE="0" if Path(command[1]).name == "upload.py" else "1",
+def run_child(command, stop, *, cwd=ROOT, grace=540, online=False):
+    env = dict(os.environ, HF_HUB_OFFLINE="0" if online or Path(command[1]).name == "upload.py" else "1",
                HF_HUB_DOWNLOAD_TIMEOUT="15", HF_HUB_ETAG_TIMEOUT="15")
     child = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True)
     sent_at = None
@@ -377,7 +377,7 @@ def run_child(command, stop, *, cwd=ROOT, grace=540):
             child.wait()
             raise RuntimeError("child exceeded checkpoint grace; no automatic continuation; inspect recovery artifacts")
         time.sleep(.1)
-    if stop.requested and (child.returncode in (0, -signal.SIGTERM) or Path(command[1]).name == "upload.py"):
+    if stop.requested and (child.returncode in (0, -signal.SIGTERM) or online or Path(command[1]).name == "upload.py"):
         raise Interrupted("time-limit warning: child exited and released its locks")
     if child.returncode:
         raise RuntimeError(f"stage exit {child.returncode}: {command}")
@@ -603,11 +603,16 @@ def publish_experiment(work, worklist, stop):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-list", required=True)
+    lists = parser.add_mutually_exclusive_group(required=True)
+    lists.add_argument("--work-list")
+    lists.add_argument("--quality-work-list", help="frozen checkpoint quality evaluation")
     parser.add_argument("--retry-failed", action="store_true")
     parser.add_argument("--uploads-only", action="store_true")
     parser.add_argument("--local", action="store_true", help="explicit local fixture/pilot execution, never implicit on login node")
     args = parser.parse_args(argv)
+    if args.quality_work_list:
+        from quality_job import worker
+        return worker(Path(args.quality_work_list))
     work = load_worklist(args.work_list)
     worker = Path(args.work_list).resolve().parent
     stop = Stop()
