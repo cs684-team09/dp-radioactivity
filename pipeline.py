@@ -606,13 +606,15 @@ def main(argv=None):
     lists = parser.add_mutually_exclusive_group(required=True)
     lists.add_argument("--work-list")
     lists.add_argument("--quality-work-list", help="frozen checkpoint quality evaluation")
+    parser.add_argument("--quality-stage", choices=["serial", "teacher", "shard"], default="serial")
+    parser.add_argument("--quality-shard", type=int)
     parser.add_argument("--retry-failed", action="store_true")
     parser.add_argument("--uploads-only", action="store_true")
     parser.add_argument("--local", action="store_true", help="explicit local fixture/pilot execution, never implicit on login node")
     args = parser.parse_args(argv)
     if args.quality_work_list:
         from quality_job import worker
-        return worker(Path(args.quality_work_list))
+        return worker(Path(args.quality_work_list), args.quality_stage, args.quality_shard)
     work = load_worklist(args.work_list)
     worker = Path(args.work_list).resolve().parent
     stop = Stop()

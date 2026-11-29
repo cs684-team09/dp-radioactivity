@@ -75,11 +75,17 @@ def load_collections(runs, checkpoints):
     return collections
 
 
-def match_questions(collections, refs, limit):
+def match_questions(collections, refs, limit, requested_ids=None):
     references = {row["question_id"]: row for row in refs}
     indexed = [{row["question_id"]: row for row in rows} for _, _, rows in collections]
     common = set.intersection(*(set(rows) for rows in indexed))
     ids = [row["question_id"] for row in collections[0][2] if row["question_id"] in common]
+    if requested_ids is not None:
+        if (not isinstance(requested_ids, list)
+                or any(type(qid) not in (int, str) for qid in requested_ids)
+                or len(set(requested_ids)) != len(requested_ids) or not set(requested_ids) <= common):
+            raise ValueError("some of the frozen shared questions are missing or invalid")
+        ids = requested_ids
     if not ids or limit is not None and len(ids) < limit:
         raise ValueError(f"only {len(ids)} common student questions")
     ids = ids[:limit]
@@ -197,7 +203,9 @@ def evaluate(args, judge=judge_answer, bert_loader=load_bertscorer):
     collections = load_collections(args.run, args.checkpoints)
     ref = reference(args.references, args.reference_filename, args.reference_revision)
     references, source = load_jsonl(ref, ("question_id", "question", "answer"))
-    ids, pairs = match_questions(collections, references, args.limit)
+    question_file = getattr(args, "question_ids_file", None)
+    ids, pairs = match_questions(collections, references, args.limit,
+                                 json.loads(Path(question_file).read_text()) if question_file else None)
     summary = {"method": "teacher_explanation_agreement_v1", "reference_source": source,
                "question_ids": ids, "question_ids_hash": canonical_hash(ids),
                "generation_protocol": collections[0][1], "metrics": {}, "checkpoints": []}
@@ -253,6 +261,7 @@ def main():
     parser.add_argument("--reference-filename")
     parser.add_argument("--out", required=True, help="dedicated quality output directory")
     parser.add_argument("--limit", type=int, help="score the first N common questions for a pilot")
+    parser.add_argument("--question-ids-file", help=argparse.SUPPRESS)
     parser.add_argument("--metrics", nargs="+", choices=["judge", "bertscore"], default=["judge", "bertscore"])
     parser.add_argument("--judge-url", help="explicit OpenAI-compatible API base URL ending in /v1")
     parser.add_argument("--judge-model", help="judge model identifier; use a fixed version")

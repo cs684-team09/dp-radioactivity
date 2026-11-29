@@ -90,6 +90,15 @@ class CheckpointQualityTests(unittest.TestCase):
             self.assertEqual(judge.call_count, 3)
             self.assertFalse((root / "bert-only/judge-cache.sqlite3").exists())
 
+            ids_file = root / "shared-questions.json"
+            write_json(ids_file, [2, 7])
+            args.question_ids_file = str(ids_file)
+            self.assertEqual(quality.evaluate(args, judge, load_bert)["question_ids"], [2, 7])
+            write_json(ids_file, [19])
+            with self.assertRaisesRegex(ValueError, "frozen shared questions"):
+                quality.evaluate(args, judge, load_bert)
+            args.question_ids_file = None
+
             write_rows(refs, [{"question_id": 7, "question": "Question 7?", "answer": "reference"}])
             with self.assertRaisesRegex(ValueError, "missing teacher answer"):
                 quality.evaluate(args, judge, load_bert)

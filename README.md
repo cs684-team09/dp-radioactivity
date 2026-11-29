@@ -30,8 +30,31 @@ HF_HUB_OFFLINE=0 python quality_job.py submit \
   --cook-proof runs/cook-smoke-quality/cook-proof.json
 ```
 
+The default scores the questions shared by the saved generations. Add `--n-prompts 500` and use
+a new output directory, such as `--out "$study/answer-quality-500"`, to score 500 questions per
+checkpoint. This extends the student answer collections using the saved adapters and the original
+decoding settings, reuses existing answers, and generates the clean references for the same
+500 prompts. The quality job publishes its two scoring reports.
+
+Add `--parallel` to generate references once, then submit a separate one-GPU Slurm job per
+configuration. The default is up to four active GPU workers. Use `--max-parallel N` to choose
+a lower limit if needed. Workers save their own scoring progress and requeue
+independently. Once every worker succeeds, a CPU job verifies that they scored the same questions,
+combines their reports, and publishes them to the same private results repo. For example:
+
+```bash
+HF_HUB_OFFLINE=0 python quality_job.py submit \
+  --spec "$study/spec.json" --runs-root "$study/students" \
+  --n-prompts 500 --parallel --max-parallel 4 \
+  --out "$study/answer-quality-500-parallel" \
+  --cook-proof runs/cook-smoke-quality/cook-proof.json
+```
+
+The output directory's `submission.json` lists the Slurm job IDs. Per-worker reports and caches
+live under `workers/<run-id>/`. The combined reports and upload receipt are in the output directory.
+
 If compute-node Hugging Face access fails, the worker keeps the reports and prints a login-node upload
-command. Retry publication with `HF_HUB_OFFLINE=0 python quality_job.py publish --out "$study/answer-quality"`.
+command in serial mode. Retry publication with `HF_HUB_OFFLINE=0 python quality_job.py publish --out <output-directory>`.
 
 ### Run the scorers separately
 
