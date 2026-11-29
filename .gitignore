@@ -226,3 +226,5 @@ logs/
 
 # Question sets made by prep_eli5.py (uploaded to Hugging Face, not committed)
 data/
+
+.DS_Store

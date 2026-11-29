@@ -10,6 +10,68 @@ The repository includes teacher generation, student training, watermark evaluati
 pipeline. Experiment choices belong in JSON recipes or command-line overrides; Python does not select a special
 experiment profile.
 
+## Score checkpoint answers against a clean teacher
+
+`checkpoint_quality.py` compares saved base, snapshot, and final answers on the same questions.
+It reports teacher-explanation agreement from an independent LLM and BERTScore precision, recall,
+and F1. It reuses completed generation artifacts, so student adapters and GPUs are unnecessary for
+the scoring step. For a Hugging Face download, keep each run's `evaluation_index.json` and the saved
+evaluation directories, including their configs, completion markers, answers, and summaries.
+
+Use clean teacher answers with the same `question_id` and `question` text as the student generations.
+The JSONL also needs an `answer` field. The prepared `eval_heldout.jsonl` is questions only and
+`validation.jsonl` is a different split. If teacher answers for these held-out questions are missing,
+generate them once. For the prepared δ=4 study, the following runs on Cook from the repository root
+after the study's inputs have been cached. Use 128 for the intermediate checkpoint comparison, or
+500 to support the full final-model comparison.
+
+```bash
+mkdir -p logs
+env -u HF_REPO SBATCH_EXCLUDE=cook033,cook034 sbatch teacher/generate.sbatch \
+  --run-dir runs/heldout-clean-teacher \
+  --prompts cs684-team09/eli5-smollm2-1.7b-kgw-train10k-val1k-eval1k \
+  --prompts-revision 62497cf8aee81a3cf3782ec3fd4535455ae724b0 \
+  --prompts-filename eval_heldout.jsonl \
+  --model-revision 31b70e2e869a7173562077fd711b654946d38674 \
+  --student-revision a10cc1512eabd3dde888204e902eca88bddb4951 \
+  --delta 0 --n-prompts 500
+```
+
+Wait for the teacher's `DONE` marker. Use `runs/heldout-clean-teacher/generations.jsonl` as the
+reference input. The scorer also accepts a pinned HF dataset reference JSON or a dataset repo with
+`--reference-filename` and `--reference-revision`.
+
+Run scoring in an environment with PyTorch and `bert-score==0.3.13`. The default is a
+revision-pinned RoBERTa-base on CPU. For judge scoring, start an independent OpenAI-compatible
+chat-completions endpoint that supports JSON object output. Set `ANSWER_JUDGE_API_KEY` in the
+environment if the endpoint requires authentication. The command sends the question and both
+answers to the selected endpoint. A local endpoint keeps that evaluation on your machine.
+
+```bash
+python -m pip install 'bert-score==0.3.13'
+
+run=runs/path/to/student-run
+refs=runs/heldout-clean-teacher/generations.jsonl
+judge_model=YOUR_SERVED_MODEL
+python checkpoint_quality.py --run "$run" --references "$refs" \
+  --judge-url http://localhost:11434/v1 --judge-model "$judge_model" \
+  --limit 5 --out runs/quality-pilot
+```
+
+Remove `--limit` to score every question shared by the selected checkpoints. Omit `--checkpoints`
+to score all indexed targets. For a 3-vs-10-epoch comparison at the same final ε, give both run
+directories with repeated `--run` and use `--checkpoints final`. Use `--metrics bertscore` to
+score without an endpoint, or `--metrics judge` to skip the embedding model. The BERTScore model
+can be cached beforehand with `hf download FacebookAI/roberta-base --revision e2da8e2f811d1448a5b465c236feacd80ffbac7b config.json model.safetensors vocab.json merges.txt tokenizer.json tokenizer_config.json`.
+
+The output directory contains `summary.json` with checkpoint-level results and input identities,
+and `per-answer.csv` with one row per checkpoint and question. Rerun with the same output directory
+to reuse completed judge requests. The judge uses scores 0 for a materially different or contradictory
+explanation, 1 for partial agreement, and 2 for preservation of the teacher's essential explanation.
+It also flags plausible alternatives and questionable references. BERTScore flags any pair where its
+tokenizer truncates either answer. Interpret both measures as agreement with the teacher. The reports
+are written locally.
+
 ## Core study: one delta per teammate, four configurations each
 
 `experiments/specs/core4-grid.json` now contains **one dataset (currently delta 2)**. It expands to standard training

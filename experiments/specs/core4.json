@@ -82,9 +82,10 @@
     "filename": "validation.jsonl"
   },
   "snapshot_epochs": [
-    1
+    1, 2
   ],
   "output_repo_prefix": null,
   "output_repo": null,
   "results_repo": "cs684-team09/eli5-kgw-d4-dp8-r32-b256-lr1e3-e3-s0"
 }
+
